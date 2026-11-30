@@ -21,3 +21,4 @@ sessions/knowledge/
 
 # Test artifacts
 tests/bin/pjsua-linux-*
+tests/bin/.Dockerfile.pjsua

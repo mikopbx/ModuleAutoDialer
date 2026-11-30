@@ -3,11 +3,11 @@
  * E2E тест: IVR-опрос (polling).
  *
  * Сценарий:
- * 1. Используем существующий опрос (polling_id из конфига) — диалплан
- *    генерируется при старте модуля, новые опросы не получают контексты.
+ * 1. Создание тестового опроса через API (POST /polling перегенерирует диалплан)
  * 2. Создание задачи с innerNumType=polling
  * 3. PJSUA принимает вызов, через AMI PlayDTMF отправляется "1"
  * 4. Проверка: result = SUCCESS_POLLING, PolingResults содержит ответ
+ * 5. Удаление задачи и опроса
  *
  * Запуск: php -f tests/e2e/test-polling-ivr.php
  */
@@ -27,14 +27,24 @@ $runner->run('Polling IVR: answer question with DTMF', function() use ($api, $co
     $clientSip = $config['sip_client'];
     $pjsua = null;
     $ami = null;
-
-    // Используем существующий опрос — его контекст уже в диалплане
-    $pollingId = $config['polling_id'];
+    $pollingId = '';
+    $taskId = '';
 
     try {
         // 0. Подключение к AMI (для отправки DTMF)
         $ami = new AmiHelper();
         assertTrue($ami->connect(), 'AMI connected');
+
+        // Собственный опрос теста; ждём его контекст в диалплане
+        $pollingId = $api->createTestPolling($testCrmId);
+        assertNotEmpty($pollingId, 'Test polling created');
+        // Контекст первого вопроса создаётся только при успешном TTS — проверяем его, а не только exten опроса
+        $pollingReady = $pollingId !== ''
+            && $ami->waitForDialplanExtension("dialer-polling-{$pollingId}-1", 's');
+        assertTrue($pollingReady, 'Polling question context in dialplan');
+        if (!$pollingReady) {
+            return;
+        }
 
         // 1. Запуск PJSUA-клиента (транк)
         $pjsua = new PjsuaManager(array_merge($clientSip, [
@@ -98,10 +108,11 @@ $runner->run('Polling IVR: answer question with DTMF', function() use ($api, $co
 
         assertTrue(count($ourPollResults) >= 1, 'Polling results recorded');
 
-        // Cleanup
-        $api->deleteTask($taskId);
-
     } finally {
+        if ($taskId !== '') {
+            $api->deleteTask($taskId);
+        }
+        $api->deletePollingsByCrmId($testCrmId);
         if ($pjsua !== null) {
             $pjsua->stop();
         }

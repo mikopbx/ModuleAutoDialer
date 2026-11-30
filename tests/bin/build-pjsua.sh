@@ -49,6 +49,14 @@ RUN cat > pjlib/include/pj/config_site.h <<'EOF'
 #define PJMEDIA_AUDIO_DEV_HAS_PORTAUDIO 0
 EOF
 
+# musl записывает pthread_t в pthread_create() только после старта потока.
+# Поток pjmedia clock успевает вызвать pj_thread_set_prio(pj_thread_this())
+# с rec->thread == 0 и падает с SIGSEGV в pthread_getschedparam().
+# Патч: поток сам заполняет свой handle до вызова пользовательской функции.
+RUN sed -i 's|^    pj_thread_t \*rec = (pj_thread_t\*)param;$|&\n    rec->thread = pthread_self();|' \
+        pjlib/src/pj/os_core_unix.c && \
+    grep -q '^    rec->thread = pthread_self();$' pjlib/src/pj/os_core_unix.c
+
 RUN ./configure \
     --disable-video \
     --disable-v4l2 \

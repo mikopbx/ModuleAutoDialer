@@ -140,6 +140,47 @@ class ApiClient
     }
 
     /**
+     * Создание тестового опроса из одного вопроса: "1" — ответ, после него опрос завершается.
+     * POST /polling сам перегенерирует диалплан (dialer-polling,{id}).
+     * Возвращает id опроса или пустую строку при ошибке.
+     */
+    public function createTestPolling(string $crmId): string
+    {
+        $result = $this->createPolling([
+            'crmId'     => $crmId,
+            'name'      => 'autotest E2E poll',
+            'questions' => [
+                [
+                    'questionId'   => '1',
+                    'questionText' => 'Нажмите один.',
+                    'press'        => [
+                        ['key' => '1', 'action' => 'answer', 'value' => 'yes', 'nextQuestion' => ''],
+                    ],
+                ],
+            ],
+        ]);
+        if (!($result['result'] ?? false)) {
+            echo '  [API] createTestPolling failed: ' . json_encode($result['messages'] ?? $result, JSON_UNESCAPED_UNICODE) . "\n";
+            return '';
+        }
+        return (string)($result['data']['id'] ?? '');
+    }
+
+    /**
+     * Удаление всех опросов с заданным crmId.
+     * Нужно, если POST /polling сохранил опрос, но ответ не дошёл (таймаут IPC) и id неизвестен.
+     */
+    public function deletePollingsByCrmId(string $crmId): void
+    {
+        $list = $this->getPollings()['data'] ?? [];
+        foreach ((array)$list as $poll) {
+            if ((string)($poll['crmId'] ?? '') === $crmId && isset($poll['id'])) {
+                $this->deletePolling((string)$poll['id']);
+            }
+        }
+    }
+
+    /**
      * Список опросов.
      * GET /polling
      */
