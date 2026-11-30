@@ -3,6 +3,7 @@
  * E2E тест: повторные попытки дозвона.
  *
  * Сценарий:
+ * 0. Создание тестового опроса через API (удаляется в конце теста)
  * 1. Запуск клиента PJSUA (транк зарегистрирован с самого начала)
  * 2. Создание polling-задачи с maxAttempt=2, tryInterval=30
  * 3. Первая попытка: вызов проходит, но DTMF не отправляется → FAIL_POLLING
@@ -26,14 +27,24 @@ $runner->run('Retry: fail first attempt (FAIL_POLLING), succeed on second', func
     $testCrmId = $config['test_crm_prefix'] . 'retry-' . time();
     $pjsuaClient = null;
     $ami = null;
-
-    // Используем существующий опрос — его контекст уже в диалплане
-    $pollingId = $config['polling_id'];
+    $pollingId = '';
+    $taskId = '';
 
     try {
         // 0. Подключение к AMI
         $ami = new AmiHelper();
         assertTrue($ami->connect(), 'AMI connected');
+
+        // Собственный опрос теста; ждём его контекст в диалплане
+        $pollingId = $api->createTestPolling($testCrmId);
+        assertNotEmpty($pollingId, 'Test polling created');
+        // Контекст первого вопроса создаётся только при успешном TTS — проверяем его, а не только exten опроса
+        $pollingReady = $pollingId !== ''
+            && $ami->waitForDialplanExtension("dialer-polling-{$pollingId}-1", 's');
+        assertTrue($pollingReady, 'Polling question context in dialplan');
+        if (!$pollingReady) {
+            return;
+        }
 
         // 1. Запуск клиента PJSUA (транк зарегистрирован сразу)
         $pjsuaClient = new PjsuaManager(array_merge($config['sip_client'], [
@@ -126,10 +137,11 @@ $runner->run('Retry: fail first attempt (FAIL_POLLING), succeed on second', func
             echo "  Second attempt result: {$secondResult['result']} (attempt #{$secondResult['attemptNumber']})\n";
         }
 
-        // Cleanup
-        $api->deleteTask($taskId);
-
     } finally {
+        if ($taskId !== '') {
+            $api->deleteTask($taskId);
+        }
+        $api->deletePollingsByCrmId($testCrmId);
         if ($pjsuaClient !== null) {
             $pjsuaClient->stop();
         }

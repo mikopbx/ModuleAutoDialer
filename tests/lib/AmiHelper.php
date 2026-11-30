@@ -223,6 +223,24 @@ class AmiHelper
     }
 
     /**
+     * Ожидание появления extension в контексте диалплана (после dialplan reload).
+     */
+    public function waitForDialplanExtension(string $context, string $exten, int $timeout = 15): bool
+    {
+        $deadline = time() + $timeout;
+        $cmd = 'asterisk -rx ' . escapeshellarg("dialplan show {$exten}@{$context}") . ' 2>/dev/null';
+        while (time() < $deadline) {
+            $output = (string)shell_exec($cmd);
+            if (strpos($output, "'{$exten}' =>") !== false) {
+                return true;
+            }
+            usleep(500000);
+        }
+        echo "  [AMI] Extension {$exten}@{$context} not found in dialplan within {$timeout}s\n";
+        return false;
+    }
+
+    /**
      * Отключение.
      */
     public function disconnect(): void

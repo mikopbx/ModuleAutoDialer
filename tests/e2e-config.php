@@ -41,7 +41,6 @@ return [
     'dial_prefix'    => '999',       // Префикс маршрута AutoDialer
     'operator_exten' => '228',       // Внутренний номер оператора
     'test_phone'     => '79990000228', // Тестовый номер клиента
-    'polling_id'     => '15',        // ID существующего опроса (диалплан генерируется при старте модуля)
 
     // Паттерны каналов AMI (автоматически из sip_client/sip_operator username)
     'trunk_channel'    => 'PJSIP/SIP-1692280724-',
