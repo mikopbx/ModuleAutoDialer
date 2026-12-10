@@ -117,6 +117,16 @@ mv babel.config.json.bak babel.config.json
 - `attemptUntilSignal=1` — повторять до внешнего сигнала (`task-signal-close`), игнорируя статус дозвона
 - При каждой повторной попытке создаётся новая запись в `TaskResults` с инкрементом `attemptNumber`
 
+### Входящий вызов как досрочное выполнение задачи
+
+`agi-bin/inbound-confirm.php` подключается вручную в подконтексте провайдера (`[<контекст>-custom]`, вызывается ядром через `GosubIf`). Скрипт ищет по номеру звонящего незакрытую строку в задаче со `state` 0 или 2, с опросом из аргумента `polling=` и сегодняшней датой в `params.speach` (`Lib/InboundDepartureDate.php`), захватывает её через `ConnectorDB::invoke('startInboundPolling', ...)` и делает `Goto(dialer-polling,{id},1)` с `M_TASK_ID`, `M_OUT_NUMBER`, `M_PARAMS`, `M_INBOUND=1`.
+
+- Строка в состоянии `InboundPolling` закрывается с `SUCCESS_POLLING` при любом исходе (ответ, клавиша `2`, три повтора, отбойка); новая попытка не создаётся
+- Ответы опроса хранятся с префиксом `-` у `questionCrmId` (`agi-bin/saveResult.php`), чтобы 1С показал решение пассажира
+- Клавиша `2`, таймаут после трёх воспроизведений и три неверные клавиши возвращают вызов в стандартный маршрут (`dialer-inbound-return` → `Return()`)
+- Все добавленные строки диалплана защищены условием по `M_INBOUND` — для исходящего обзвона поведение не меняется
+- Если номер есть в нескольких подходящих задачах, закрываются все, ответы копируются под каждую (`ConnectorDB::finishInboundSiblings()`)
+
 ### Группировка номеров по клиенту
 
 При указании `clientId` в номерах задачи: если дозвонились на один номер клиента, остальные номера того же клиента автоматически закрываются с результатом `SUCCESS_ANOTHER_PHONE`.
@@ -136,6 +146,7 @@ mv babel.config.json.bak babel.config.json
 | TTS Yandex | `Lib/YandexSynthesize.php` | Синтез речи через Yandex Cloud API |
 | TTS RHVoice | `Lib/RHVoiceSynthesize.php` | Синтез речи через локальный сервер RHVoice |
 | AGI-скрипты | `agi-bin/saveResult.php`, `change-state-task.php`, `gen-update-media-file.php` | Исполняются Asterisk'ом в контексте вызова |
+| Входящий вызов | `agi-bin/inbound-confirm.php` | Запуск опроса задачи по входящему звонку клиента; подключается вручную в `[<контекст провайдера>-custom]` с аргументом `polling=<id>` |
 | Cron-watchdog | `bin/safe.php` | Проверка и перезапуск воркеров из cron; убивает дубликаты процессов |
 
 ### Межпроцессное взаимодействие (IPC)
@@ -257,6 +268,8 @@ mv babel.config.json.bak babel.config.json
 - `dialer-out-originate-in-hangup-handler` — обработка завершения вызова
 - `dialer-polling` — контекст IVR-опросов
 - `dialer-polling-{pollId}-{questionId}` — контексты для каждого вопроса
+- `dialer-inbound-return` — возврат входящего вызова в стандартный маршрут (клавиша `2`, три повтора без ответа или с ошибками)
+- `dialer-inbound-hangup` — закрытие строки задачи при отбойке входящего вызова
 
 ### AGI-события (хуки в диалплане)
 
@@ -425,6 +438,9 @@ tests/
     test-time-offset-storage-contract.php — модель и пути сохранения смещения
     test-time-offset-api.php — хранение TimeOffset через REST API
     test-time-offset-selection.php — выбор допустимого номера через Worker
+    test-inbound-departure-date.php — разбор даты отправления из params.speach (локально или на PBX)
+    test-inbound-start.php — захват строки задачи для входящего вызова (PBX)
+    test-inbound-dialplan.php — контексты и строки диалплана входящего вызова (PBX)
   e2e/
     test-basic-call.php      — базовый исходящий звонок
     test-callback.php        — callback-режим (isCallback=1)
@@ -432,6 +448,7 @@ tests/
     test-client-grouping.php — группировка номеров по clientId
     test-polling-ivr.php     — IVR-опрос с DTMF через AMI PlayDTMF
     test-working-hours.php   — рабочее время (timeStart/timeEnd)
+    test-inbound-polling.php — входящий вызов запускает опрос задачи (AMI Originate и временные приложения диалплана)
   e2e-config.php   — SIP-креденшлы, номера, таймауты
   run-all.php      — запуск всех тестов (каждый в отдельном PHP-процессе)
 ```
@@ -474,6 +491,14 @@ Unit/integration тесты используют `ApiClient` для HTTP-зап�
 4. При необходимости отправить DTMF через `AmiHelper::waitAndSendDtmf()`
 5. Ожидать результат через `ApiClient::pollResults()`
 6. Проверить assertions, cleanup задачи
+
+### Паттерн E2E входящего вызова
+
+`tests/e2e/test-inbound-polling.php` не использует входящий маршрут АТС. Вызов имитируется через `AmiHelper::originateToContext()`: Asterisk звонит транку `SIP-1692280724`, pjsua отвечает, канал передаётся в контекст `applications`. Чтобы воспроизвести рабочее подключение (AGI внутри `Gosub`, возврат командой `Return`), тест через библиотеки ядра (`DialplanApplications\SaveRecordAction` / `DeleteRecordAction` + `PBX::dialplanReload()`) создаёт два приложения диалплана — «маршрут» (`Gosub` на подконтекст, затем `Goto(internal,228,1)`) и сам подконтекст с `AGI(inbound-confirm.php, polling=<id>)` — и удаляет их в cleanup. Опрос и задачи тест создаёт сам.
+
+Формат `CallerID` в AMI Originate — «имя <номер>»; форма `PJSIP/<endpoint>/<номер>` для Originate через транк не проходит, нужен явный URI `sip:<user>@127.0.0.1:<port>`.
+
+При проверке ответов опроса тесты фильтруют `resultsPoling` по номеру телефона: id удалённых задач могут использоваться повторно.
 
 ### Конфигурация E2E: `tests/e2e-config.php`
 

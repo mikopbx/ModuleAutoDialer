@@ -28,6 +28,7 @@ use MikoPBX\PBXCoreREST\Lib\PBXApiResult;
 use Modules\ModuleAutoDialer\Lib\AutoDialerMain;
 use Modules\ModuleAutoDialer\Lib\DialingCandidateSelector;
 use Modules\ModuleAutoDialer\Lib\DialingWindow;
+use Modules\ModuleAutoDialer\Lib\InboundDepartureDate;
 use Modules\ModuleAutoDialer\Lib\YandexRecognize;
 use Modules\ModuleAutoDialer\Lib\Logger;
 use Modules\ModuleAutoDialer\Lib\MikoPBXVersion;
@@ -61,6 +62,8 @@ class ConnectorDB extends WorkerBase
     public const EVENT_POLLING_END                  = 'EVENT_POLLING_END';
     public const EVENT_ALL_USER_BUSY                = 'allUserBusy';
     public const EVENT_USER_CANCEL_CALLBACK         = 'UserCancelCallback';
+    // Строка номера захвачена входящим вызовом (agi-bin/inbound-confirm.php).
+    public const EVENT_INBOUND_POLLING               = 'InboundPolling';
     public const RESULT_SUCCESS                     = 'SUCCESS';
     public const RESULT_SUCCESS_ANOTHER_PHONE       = 'SUCCESS_ANOTHER_PHONE';
     public const RESULT_SUCCESS_EXTERNAL_SIGNAL     = 'SUCCESS_EXTERNAL_SIGNAL';
@@ -141,7 +144,7 @@ class ConnectorDB extends WorkerBase
         'getSliceTask', 'deleteTask', 'addClient', 'deleteClient', 'findClientByPhone',
         'addPolling', 'deletePolling', 'addQuestion', 'changeTask', 'getTask', 'getTasks',
         'addTask', 'taskSignalClose', 'getResults', 'getResultsPolling',
-        'getPolling', 'getPollingById',
+        'getPolling', 'getPollingById', 'startInboundPolling',
         'recognizeAudio', 'getRecognizedResults', 'getResultsPollingByLinkedId',
     ];
 
@@ -411,6 +414,14 @@ class ConnectorDB extends WorkerBase
             $this->logger->writeInfo(['Ignoring event for CreateTask row (belongs to previous attempt)', 'state' => $state, 'taskId' => $taskId]);
             return true;
         }
+        // Строка захвачена входящим вызовом (agi-bin/inbound-confirm.php).
+        $inboundEvent = ($data['INBOUND'] ?? '') === '1';
+        $isInboundRow = $taskRow->state === self::EVENT_INBOUND_POLLING;
+        if($isInboundRow && !$inboundEvent){
+            // Событие относится к параллельному исходящему вызову — игнорируем.
+            $this->logger->writeInfo(['action' => __FUNCTION__, 'state' => 'Ignore outbound event for inbound row', 'event' => $state, 'taskId' => $taskId]);
+            return true;
+        }
         $taskRow->changeTime = microtime(true);
         if(isset($data['CALL_ID'])){
             $taskRow->verboseCallId = $data['CALL_ID'];
@@ -427,12 +438,18 @@ class ConnectorDB extends WorkerBase
             $taskRow->state = $state;
             $taskRow->result = self::RESULT_SUCCESS_POLLING;
         }elseif(self::EVENT_POLLING === $state){
-            $taskRow->state = $state;
+            if(!$isInboundRow){
+                // Для строки входящего вызова сохраняем состояние InboundPolling.
+                $taskRow->state = $state;
+            }
         }elseif(self::EVENT_ALL_USER_BUSY === $state || self::EVENT_USER_CANCEL_CALLBACK === $state){
             $taskRow->state = $state;
             $taskRow->result = self::RESULT_FAIL_USER_BUSY;
         }elseif(self::EVENT_END_CALL === $state){
-            if($taskRow->state === self::EVENT_POLLING){
+            if($isInboundRow){
+                // Входящий вызов завершился до конца опроса. Пассажир на связи — считаем дозвон.
+                $taskRow->result = self::RESULT_SUCCESS_POLLING;
+            }elseif($taskRow->state === self::EVENT_POLLING){
                 $taskRow->result = self::RESULT_FAIL_POLLING;
             }elseif ($data['DIALSTATUS'] === 'ANSWER'){
                 if($data['IS_CALLBACK'] === '1'){
@@ -495,10 +512,12 @@ class ConnectorDB extends WorkerBase
 
         // Check whether to ignore the call result status.
         $attemptUntilSignal = (int)($data['ATTEMPT_UTIL_SIGNAL'] ?? 0);
+        // Для строки входящего вызова новую попытку не создаём: пассажир уже на связи.
+        $allowRetry = !$isInboundRow && !$inboundEvent;
         if(!$result){
             $this->logger->writeError(['action' => __FUNCTION__, 'state' => 'Fail update state', 'outNum' => $outNum, 'taskId' => $taskId, 'data' => $data]);
-        }elseif(( ($attemptUntilSignal === 1 && !empty($taskRow->result)) || strpos($taskRow->result ?? '', self::RESULT_FAIL) === 0)
-                &&  $taskRow->attemptNumber < (int)($data['MAX_ATTEMPT'] ?? 1)){
+        }elseif($allowRetry && (( ($attemptUntilSignal === 1 && !empty($taskRow->result)) || strpos($taskRow->result ?? '', self::RESULT_FAIL) === 0)
+                &&  $taskRow->attemptNumber < (int)($data['MAX_ATTEMPT'] ?? 1))){
             $newTaskRow = new TaskResults();
             $keysForCopy = ['taskId', 'phoneId', 'clientId', 'phone', 'params'];
             foreach ($keysForCopy as $key) {
@@ -532,7 +551,66 @@ class ConnectorDB extends WorkerBase
                 $clientRow->save();
             }
         }
+        if($result && $isInboundRow && !empty($taskRow->result)){
+            $this->finishInboundSiblings($taskRow);
+        }
         return $result;
+    }
+
+    /**
+     * Закрывает строки этого же номера в остальных задачах, захваченных входящим вызовом,
+     * и переносит ответы опроса под эти задачи.
+     * @param TaskResults $taskRow
+     * @return void
+     */
+    private function finishInboundSiblings(TaskResults $taskRow): void
+    {
+        if(empty($taskRow->linkedId)){
+            return;
+        }
+        // Поиск по phoneId использует индекс; в состоянии InboundPolling у номера — строки одного вызова.
+        $siblings = TaskResults::find([
+            'conditions' => 'phoneId = :phoneId: AND state = :state: AND closeTime = 0 AND id <> :id:',
+            'bind' => [
+                'phoneId' => $taskRow->phoneId,
+                'state'   => self::EVENT_INBOUND_POLLING,
+                'id'      => $taskRow->id,
+            ],
+        ]);
+        $answers = null;
+        foreach ($siblings as $sibling){
+            if($sibling->linkedId !== $taskRow->linkedId){
+                continue;
+            }
+            $sibling->state      = $taskRow->state;
+            $sibling->result     = $taskRow->result;
+            $sibling->closeTime  = $taskRow->closeTime;
+            $sibling->changeTime = microtime(true);
+            if(!$sibling->save()){
+                continue;
+            }
+            if($answers === null){
+                $answers = PolingResults::find([
+                    'conditions' => 'phoneId = :phoneId: AND linkedId = :linkedId:',
+                    'bind' => ['phoneId' => $taskRow->phoneId, 'linkedId' => $taskRow->linkedId],
+                ]);
+            }
+            foreach ($answers as $answer){
+                if((int)$answer->taskId === (int)$sibling->taskId){
+                    continue;
+                }
+                $copy = new PolingResults();
+                foreach ($answer->toArray() as $key => $value){
+                    if('id' === $key){
+                        continue;
+                    }
+                    $copy->writeAttribute($key, $value);
+                }
+                $copy->taskId     = $sibling->taskId;
+                $copy->changeTime = microtime(true);
+                $copy->save();
+            }
+        }
     }
 
     /**
@@ -1168,6 +1246,187 @@ class ConnectorDB extends WorkerBase
             $this->moduleDb->rollback();
         }
         return $res->getResult();
+    }
+
+    /**
+     * Ищет строку номера в задачах на обзвон и захватывает её для входящего вызова.
+     * Подходят задачи со state 0 или 2, с опросом из $pollingIds, с датой отправления
+     * в params.speach равной сегодняшней и без ранее данного ответа.
+     *
+     * @param $phoneId
+     * @param $phone
+     * @param $linkedId
+     * @param $callId
+     * @param $pollingIds
+     * @return array ['taskId', 'pollingId', 'params'] либо ['reason']
+     */
+    public function startInboundPolling($phoneId, $phone, $linkedId, $callId, $pollingIds): array
+    {
+        $res = ['reason' => ''];
+        // id опросов — числовые внутренние id (m_Polling.id), поэтому список можно подставить в запрос буквально.
+        $pollingIds = array_values(array_unique(array_filter(array_map(static function ($id) {
+            return preg_replace('/\D/', '', (string)$id);
+        }, (array)$pollingIds), 'strlen')));
+        if(empty($phoneId) || empty($pollingIds)){
+            $res['reason'] = 'empty phoneId or polling filter';
+            return $res;
+        }
+        $manager = $this->di->get('modelsManager');
+        $parameters = [
+            'models'     => [
+                'TaskResults' => TaskResults::class,
+            ],
+            // Поиск идёт по индексу phoneId и не зависит от числа задач.
+            'conditions' => "TaskResults.phoneId = :phoneId: AND Tasks.state IN ('0','2')"
+                ." AND Tasks.innerNumType = :type: AND Tasks.innerNum IN ('" . implode("','", $pollingIds) . "')",
+            'bind'       => [
+                'phoneId' => $phoneId,
+                'type'    => Tasks::TYPE_INNER_NUM_POLLING,
+            ],
+            'columns'    => [
+                'id'                => 'TaskResults.id',
+                'taskId'            => 'TaskResults.taskId',
+                'phoneId'           => 'TaskResults.phoneId',
+                'clientId'          => 'TaskResults.clientId',
+                'params'            => 'TaskResults.params',
+                'state'             => 'TaskResults.state',
+                'linkedId'          => 'TaskResults.linkedId',
+                'attemptNumber'     => 'TaskResults.attemptNumber',
+                'timeCallAllow'     => 'TaskResults.timeCallAllow',
+                'timeOffsetMinutes' => 'TaskResults.timeOffsetMinutes',
+                'closeTime'         => 'TaskResults.closeTime',
+                'taskState'         => 'Tasks.state',
+                'pollingId'         => 'Tasks.innerNum',
+            ],
+            'joins'      => [
+                'Tasks' => [
+                    0 => Tasks::class,
+                    1 => 'Tasks.id = TaskResults.taskId',
+                    2 => 'Tasks',
+                    3 => 'INNER',
+                ],
+            ],
+            'order'      => 'TaskResults.taskId ASC, TaskResults.id ASC',
+        ];
+        $rows = $manager->createBuilder($parameters)->getQuery()->execute()->toArray();
+        $byTask = [];
+        foreach ($rows as $row) {
+            $byTask[(int)$row['taskId']][] = $row;
+        }
+        // Открытые задачи раньше приостановленных, затем — с более ранним временем обзвона.
+        uasort($byTask, static function (array $a, array $b): int {
+            $sa = ((int)$a[0]['taskState'] === Tasks::STATE_OPEN) ? 0 : 1;
+            $sb = ((int)$b[0]['taskState'] === Tasks::STATE_OPEN) ? 0 : 1;
+            if ($sa !== $sb) {
+                return $sa <=> $sb;
+            }
+            $ta = (int)min(array_column($a, 'timeCallAllow'));
+            $tb = (int)min(array_column($b, 'timeCallAllow'));
+
+            return $ta !== $tb ? $ta <=> $tb : (int)$a[0]['taskId'] <=> (int)$b[0]['taskId'];
+        });
+
+        $matched = [];
+        foreach ($byTask as $taskId => $taskRows) {
+            $latest = end($taskRows);
+            $params = @unserialize((string)($latest['params'] ?? ''), ['allowed_classes' => false]);
+            $speach = is_array($params) ? (string)($params['speach'] ?? '') : '';
+            if (!InboundDepartureDate::isToday($speach)) {
+                $res['reason'] = 'departure date is not today';
+                continue;
+            }
+            $decided = PolingResults::count([
+                'taskId = :taskId: AND phoneId = :phoneId: AND questionCrmId IN ({questions:array}) AND exten IN ({keys:array})',
+                'bind' => [
+                    'taskId'   => $taskId,
+                    'phoneId'  => $phoneId,
+                    'questions' => ['0', '-0'],
+                    'keys'     => ['1', '0'],
+                ],
+            ]);
+            if ($decided > 0) {
+                $res['reason'] = 'decision already recorded';
+                continue;
+            }
+            $activeCall = false;
+            foreach ($taskRows as $row) {
+                if ((int)$row['closeTime'] === 0 && $row['state'] !== self::EVENT_CREATE_TASK) {
+                    // По номеру уже идёт исходящий вызов.
+                    $activeCall = true;
+                }
+            }
+            if ($activeCall) {
+                $res['reason'] = 'outbound call in progress';
+                continue;
+            }
+            $matched[$taskId] = $taskRows;
+        }
+        if(empty($matched)){
+            if(!empty($byTask)){
+                // Строки номера были, но не подошли — причина полезна для диагностики.
+                $this->logger->writeInfo(['action' => __FUNCTION__, 'phoneId' => $phoneId, 'reason' => $res['reason']]);
+            }
+            return $res;
+        }
+
+        try {
+            $this->moduleDb->begin();
+            foreach ($matched as $taskId => $taskRows) {
+                $claimed = false;
+                foreach ($taskRows as $row) {
+                    if ((int)$row['closeTime'] !== 0 || $row['state'] !== self::EVENT_CREATE_TASK) {
+                        continue;
+                    }
+                    $this->moduleDb->execute(
+                        'UPDATE m_TaskResults SET state = ?, linkedId = ?, verboseCallId = ?, changeTime = ? WHERE id = ?',
+                        [self::EVENT_INBOUND_POLLING, $linkedId, $callId, microtime(true), (int)$row['id']]
+                    );
+                    $claimed = true;
+                }
+                if (!$claimed) {
+                    // Все попытки исчерпаны — создаём строку для входящего вызова.
+                    $latest = end($taskRows);
+                    $this->moduleDb->execute(
+                        'INSERT INTO m_TaskResults (taskId, phoneId, phone, clientId, params, state, result, linkedId,'
+                        .' verboseCallId, changeTime, closeTime, attemptNumber, timeCallAllow, timeOffsetMinutes)'
+                        .' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                        [
+                            $taskId,
+                            $phoneId,
+                            $phone,
+                            (string)$latest['clientId'],
+                            (string)$latest['params'],
+                            self::EVENT_INBOUND_POLLING,
+                            '',
+                            $linkedId,
+                            $callId,
+                            microtime(true),
+                            0,
+                            max(array_column($taskRows, 'attemptNumber')) + 1,
+                            (int)$latest['timeCallAllow'],
+                            $latest['timeOffsetMinutes'],
+                        ]
+                    );
+                }
+            }
+            $this->moduleDb->commit();
+        } catch (\Throwable $e) {
+            $this->moduleDb->rollback();
+            $this->logger->writeError(['action' => __FUNCTION__, 'error' => $e->getMessage()]);
+            return ['reason' => 'database error'];
+        }
+
+        $primaryId = array_key_first($matched);
+        $latest = end($matched[$primaryId]);
+        $this->logger->writeInfo([
+            'action' => __FUNCTION__,
+            'phoneId' => $phoneId,
+            'taskId' => $primaryId,
+            'pollingId' => (string)$latest['pollingId'],
+            'tasks' => array_keys($matched),
+        ]);
+
+        return ['taskId' => $primaryId, 'pollingId' => (string)$latest['pollingId'], 'params' => (string)$latest['params']];
     }
 
     /**

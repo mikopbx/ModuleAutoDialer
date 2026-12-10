@@ -223,6 +223,31 @@ class AmiHelper
     }
 
     /**
+     * Исходящий вызов через AMI Originate в точку диалплана: Asterisk звонит на $channel,
+     * а после ответа передаёт канал в контекст (имитация входящего вызова).
+     */
+    public function originateToContext(string $channel, string $context, string $exten, string $callerIdNum, int $timeout = 30000): bool
+    {
+        $response = $this->sendAction([
+            'Action'   => 'Originate',
+            'Channel'  => $channel,
+            'Context'  => $context,
+            'Exten'    => $exten,
+            'Priority' => '1',
+            // Формат AMI Originate: «имя <номер>».
+            'CallerID' => 'Autotest <' . $callerIdNum . '>',
+            'Async'    => 'true',
+            'Timeout'  => (string)$timeout,
+        ]);
+        $ok = strpos($response, 'Success') !== false;
+        if (!$ok) {
+            echo "  [AMI] Originate failed: " . trim($response) . "\n";
+        }
+
+        return $ok;
+    }
+
+    /**
      * Ожидание появления extension в контексте диалплана (после dialplan reload).
      */
     public function waitForDialplanExtension(string $context, string $exten, int $timeout = 15): bool

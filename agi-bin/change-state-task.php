@@ -43,6 +43,8 @@ $data = [
     'ATTEMPT_UTIL_SIGNAL'=> $agi->get_variable('M_ATTEMPT_UTIL_SIGNAL',true),
     'MAX_RETRY'   => $agi->get_variable('M_MAX_RETRY',true),
     'TRY_INTERVAL'=> $agi->get_variable('M_TRY_INTERVAL',true),
+    // Признак входящего вызова (agi-bin/inbound-confirm.php).
+    'INBOUND'      => $agi->get_variable('M_INBOUND',true),
 ];
 
 if(ConnectorDB::EVENT_START_DIAL_IN === $event){

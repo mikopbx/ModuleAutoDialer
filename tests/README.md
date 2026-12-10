@@ -81,6 +81,8 @@ ssh serber@boffart.miko.ru \
 4. Бинарники `pjsua-linux-*` в `tests/bin/` имеют `chmod +x` и собраны текущим `build-pjsua.sh` (старые musl-сборки без патча pjlib периодически падают с SIGSEGV)
 5. AMI-доступ: логин `phpagi` / пароль `phpagi`, порт 5038
 
+`test-inbound-polling` отдельной подготовки не требует. Входящий вызов он имитирует через AMI Originate: Asterisk звонит транку `SIP-1692280724`, pjsua отвечает, и канал передаётся в диалплан. Чтобы воспроизвести рабочее подключение (AGI вызывается из подпрограммы и возвращает вызов командой `Return`), тест на время прогона создаёт два приложения диалплана — `7770071` («маршрут»: `Gosub` на подконтекст, затем `Goto(internal,228,1)`) и `7770072` (вызов `inbound-confirm.php` с аргументом `polling=<id>`) — и удаляет их в конце. Для сценариев с возвратом в маршрут тестовый оператор `228` должен быть зарегистрирован на pjsua.
+
 ## Структура тестового фреймворка
 
 ```
@@ -99,6 +101,9 @@ tests/
     test-time-offset-storage-contract.php — контракт модели и записи смещения
     test-time-offset-api.php           — сохранение 300/0/-240/NULL через REST
     test-time-offset-selection.php     — фактический выбор номера воркером
+    test-inbound-departure-date.php    — разбор даты отправления из params.speach
+    test-inbound-start.php             — захват строки задачи для входящего вызова
+    test-inbound-dialplan.php          — контексты и строки диалплана входящего вызова
   e2e/
     test-basic-call.php      — базовый исходящий звонок
     test-callback.php        — callback-режим
@@ -106,6 +111,7 @@ tests/
     test-client-grouping.php — группировка номеров по clientId
     test-polling-ivr.php     — IVR-опрос с DTMF
     test-working-hours.php   — рабочее время (timeStart/timeEnd)
+    test-inbound-polling.php — входящий вызов запускает опрос задачи
   e2e-config.php   — параметры подключения
   run-all.php      — запуск всех тестов
 ```
@@ -138,7 +144,22 @@ MODULE=/storage/usbdisk1/mikopbx/custom_modules/ModuleAutoDialer
 ssh serber@boffart.miko.ru "cd $MODULE && php tests/unit/test-time-offset-api.php"
 ssh serber@boffart.miko.ru "cd $MODULE && php tests/unit/test-time-offset-selection.php"
 ssh serber@boffart.miko.ru "cd $MODULE && php tests/unit/test-api-tasks.php"
+ssh serber@boffart.miko.ru "cd $MODULE && php tests/unit/test-inbound-start.php"
+ssh serber@boffart.miko.ru "cd $MODULE && php tests/unit/test-inbound-dialplan.php"
 ```
+
+### Что проверяют тесты входящего вызова
+
+| Тест | Где запускается | Проверка |
+|---|---|---|
+| `test-inbound-departure-date.php` | локально или на PBX | Оба формата `speach`, отказ на пустом и неверном значении, сравнение с сегодняшней датой |
+| `test-inbound-start.php` | PBX | Захват строки в задаче на паузе; пропуск неверной даты, чужого опроса, закрытой задачи и уже данного ответа; новая строка при исчерпанных попытках; закрытие без новой попытки; копия ответов во вторую задачу |
+| `test-inbound-dialplan.php` | PBX | Контексты `dialer-inbound-return` и `dialer-inbound-hangup`, клавиша `2` и возврат по таймауту в первом вопросе |
+| `test-inbound-polling.php` | PBX | Пять сценариев входящего вызова: подтверждение (ответ с префиксом `-`), клавиша `2` с возвратом в маршрут, нет ввода, отбойка во время вопроса, дата отправления не сегодня |
+
+`test-inbound-start.php` использует несуществующие id опросов (`999901`, `999902`) и задачи на паузе или закрытые: диалплан не перегенерируется, ничего не обзванивается. Интеграционные тесты входящего вызова требуют, чтобы модуль на стенде был включён — воркер `ConnectorDB` выполняет захват строки.
+
+При проверке ответов опроса тесты фильтруют `resultsPoling` по номеру телефона: id удалённых задач в SQLite могут использоваться повторно, и старые записи опроса попадают в ответ `GET /task/{id}` новой задачи с тем же id.
 
 ## Написание новых тестов
 

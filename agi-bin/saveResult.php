@@ -27,6 +27,10 @@ $agi            = new AGI();
 $result = new PolingResults();
 $result->pollingId      = $argv[1]??'';
 $result->questionCrmId  = $argv[2]??'';
+// Ответы входящего вызова храним с префиксом «-»: 1С показывает их как решение пассажира.
+if ((string)$agi->get_variable('M_INBOUND', true) === '1' && $result->questionCrmId !== '' && $result->questionCrmId[0] !== '-') {
+    $result->questionCrmId = '-' . $result->questionCrmId;
+}
 $result->result         = $argv[3]??'';
 $result->exten          = $argv[4]??'';
 $result->phone          = $agi->get_variable('M_OUT_NUMBER',true);

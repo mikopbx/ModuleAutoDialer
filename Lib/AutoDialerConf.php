@@ -168,6 +168,21 @@ class AutoDialerConf extends ConfigClass
                 'same => n,UserEvent(AutoDialer,dEvent: EndCall, OUT_NUMBER: ${M_OUT_NUMBER}, TASK_ID: ${M_TASK_ID}, DIAL_STATUS: ${M_DIALSTATUS})'.PHP_EOL.
                 'same => n,Gosub(hangup_handler,${EXTEN},1)'.PHP_EOL.
                 'same => n,return'.PHP_EOL.PHP_EOL.
+
+                // Входящий вызов пассажира (agi-bin/inbound-confirm.php): возврат в стандартный маршрут
+                // и завершение строки задачи при отбойке.
+                '[dialer-inbound-return]'.PHP_EOL.
+                'exten => s,1,NoOp(--- возврат в стандартный маршрут ---)'.PHP_EOL."\t".
+                'same => n,Set(TIMEOUT(absolute)=0)'.PHP_EOL."\t".
+                $this->getAgiActionCmd(ConnectorDB::EVENT_POLLING_END).PHP_EOL."\t".
+                'same => n,ExecIf($["${M_INBOUND_RET_MODE}" == "goto"]?Goto(${M_INBOUND_RET_CTX},${M_INBOUND_RET_EXTEN},${M_INBOUND_RET_PRI}))'.PHP_EOL."\t".
+                'same => n,Return()'.PHP_EOL.
+                'same => n,Hangup()'.PHP_EOL.PHP_EOL.
+
+                '[dialer-inbound-hangup]'.PHP_EOL.
+                'exten => s,1,NoOp()'.PHP_EOL."\t".
+                $this->getAgiActionCmd(ConnectorDB::EVENT_END_CALL).PHP_EOL."\t".
+                'same => n,return'.PHP_EOL.PHP_EOL.
             $this->genPollingContexts();
     }
 
@@ -199,13 +214,19 @@ class AutoDialerConf extends ConfigClass
             /** @var Question $question */
             $questions = Question::find("pollingId='$pollingData->id'");
             $firstQAdded = false;
+            $firstQuestionId = 0;
             foreach ($questions as $question){
                 $context = "dialer-polling-$pollingData->id-$question->crmId";
                 if($firstQAdded === false){
-                    $conf.= "\t".'same => n,Set(TIMEOUT(absolute)=120)'.PHP_EOL."\t";
+                    // Счётчик повторов: единое начальное значение для всех типов вопросов.
+                    $conf.= "\t".'same => n,Set(RETRY_COUNTER=0)'.PHP_EOL."\t";
+                    $conf.= 'same => n,Set(TIMEOUT(absolute)=120)'.PHP_EOL."\t";
                     $conf.= "same => n,Goto($context,s,1)".PHP_EOL;
                     $firstQAdded = true;
+                    $firstQuestionId = (int)$question->id;
                 }
+                // Клавиша «оператор» добавляется только в первый вопрос опроса.
+                $isFirstQuestion = ((int)$question->id === $firstQuestionId);
                 // Вопрос-подтверждение STT: AGI собирает распознанные тексты, генерирует TTS
                 if ($question->type === Question::TYPE_CONFIRMATION) {
                     // Генерируем TTS для базового текста вопроса (questionText)
@@ -226,12 +247,12 @@ class AutoDialerConf extends ConfigClass
                     $questionContexts[$context].= 'same => n,Background(${M_FILENAME})'.PHP_EOL."\t";
                     $timeout = max((int)$question->timeout, 10);
                     $questionContexts[$context].= "same => n,WaitExten($timeout)".PHP_EOL;
-                    $questionContexts[$context].= $this->genPolingActionsContexts($question->id, $question->crmId, $pollingData->id, $question->lang, (string)($question->defPress ?? ''));
+                    $questionContexts[$context].= $this->genPolingActionsContexts($question->id, $question->crmId, $pollingData->id, $question->lang, (string)($question->defPress ?? ''), $isFirstQuestion);
                     continue;
                 }
                 if(empty($question->questionText) && empty($question->questionFile) && (!empty($question->defPress) || $question->defPress == "0") ){
                     $questionContexts[$context] = "exten => s,1,Goto($context,$question->defPress,1)".PHP_EOL."\t";
-                    $questionContexts[$context].= $this->genPolingActionsContexts($question->id, $question->crmId, $pollingData->id, $question->lang, (string)($question->defPress ?? ''));
+                    $questionContexts[$context].= $this->genPolingActionsContexts($question->id, $question->crmId, $pollingData->id, $question->lang, (string)($question->defPress ?? ''), $isFirstQuestion);
                     continue;
                 }
                 if($question->questionFile && file_exists($question->questionFile)){
@@ -246,12 +267,14 @@ class AutoDialerConf extends ConfigClass
                 $questionContexts[$context] = "exten => s,1,Set(M_FILENAME=$filename)".PHP_EOL;
                 $questionContexts[$context].= "\t".'same => n,Set(RETRY_COUNTER=${IF($["${RETRY_COUNTER}x" != "x"]?${RETRY_COUNTER}:0)})'.PHP_EOL;
                 $questionContexts[$context].= "\t".'same => n,Set(RETRY_COUNTER=$[${RETRY_COUNTER} + 1])'.PHP_EOL;
+                // Входящий вызов: после трёх воспроизведений — возврат в стандартный маршрут.
+                $questionContexts[$context].= "\t".'same => n,ExecIf($[${RETRY_COUNTER} > 3 && "${M_INBOUND}x" != "x"]?Goto(dialer-inbound-return,s,1))'.PHP_EOL;
                 $questionContexts[$context].= "\t".'same => n,ExecIf($[${RETRY_COUNTER} > 3]?AGI('."$this->moduleDir/agi-bin/change-state-task.php,".ConnectorDB::EVENT_END_CALL."))".PHP_EOL;
                 $questionContexts[$context].= "\t".'same => n,ExecIf($[${RETRY_COUNTER} > 3]?Hangup())'.PHP_EOL."\t";
                 $questionContexts[$context].= 'same => n,ExecIf($["${M_PARAMS}x" != "x"]?AGI('.$this->moduleDir."/agi-bin/gen-update-media-file.php))".PHP_EOL."\t";
                 $questionContexts[$context].= 'same => n,Background(${M_FILENAME})'.PHP_EOL."\t";
                 $questionContexts[$context].= "same => n,WaitExten($question->timeout)".PHP_EOL;
-                $questionContexts[$context].= $this->genPolingActionsContexts($question->id, $question->crmId, $pollingData->id, $question->lang, (string)($question->defPress ?? ''));
+                $questionContexts[$context].= $this->genPolingActionsContexts($question->id, $question->crmId, $pollingData->id, $question->lang, (string)($question->defPress ?? ''), $isFirstQuestion);
             }
             $conf.= "\t"."same => n,Hangup()".PHP_EOL;
         }
@@ -274,14 +297,19 @@ class AutoDialerConf extends ConfigClass
      * @param $questionId
      * @param $pollingDataId
      * @param $lang
+     * @param bool $isFirstQuestion первый вопрос опроса — в него добавляется клавиша «оператор»
      * @return string
      */
-    private function genPolingActionsContexts($questionId, $questionCrmId, $pollingDataId, $lang, string $defPress = ''):string
+    private function genPolingActionsContexts($questionId, $questionCrmId, $pollingDataId, $lang, string $defPress = '', bool $isFirstQuestion = false):string
     {
         $conf = '';
+        $hasKeyTwo = false;
         /** @var QuestionActions $actionData */
         $actions = QuestionActions::find("questionId='$questionId' AND pollingId='$pollingDataId'");
         foreach ($actions as $actionData){
+            if((string)$actionData->key === '2'){
+                $hasKeyTwo = true;
+            }
             $conf.= "exten => $actionData->key,1,NoOp()".PHP_EOL."\t";
             if($actionData->action === QuestionActions::ACTION_ANSWER || $actionData->action === QuestionActions::ACTION_RESTART){
                 $conf.= "same => n,AGI($this->moduleDir/agi-bin/saveResult.php,$pollingDataId,$questionCrmId,$actionData->value,\${EXTEN})".PHP_EOL."\t";
@@ -360,10 +388,18 @@ class AutoDialerConf extends ConfigClass
             $conf.= "same => n,Hangup()".PHP_EOL;
         }
         $conf.= 'exten => e,1,Goto(${CONTEXT},s,1)'.PHP_EOL;
+        if($isFirstQuestion && !$hasKeyTwo){
+            // Клавиша «оператор» входящего вызова: возврат в стандартный маршрут.
+            // Для исходящего обзвона клавиша остаётся неверной.
+            $conf.= 'exten => 2,1,ExecIf($["${M_INBOUND}x" == "x"]?Goto(i,1))'.PHP_EOL."\t";
+            $conf.= 'same => n,Goto(dialer-inbound-return,s,1)'.PHP_EOL;
+        }
+        // Входящий вызов: после третьего ожидания без ответа — возврат в стандартный маршрут.
+        $conf.= 'exten => t,1,ExecIf($["${M_INBOUND}x" != "x" && ${RETRY_COUNTER} >= 3]?Goto(dialer-inbound-return,s,1))'.PHP_EOL;
         if ($defPress !== '') {
-            $conf.= "exten => t,1,Goto(dialer-polling-$pollingDataId-$defPress,s,1)".PHP_EOL;
+            $conf.= "same => n,Goto(dialer-polling-$pollingDataId-$defPress,s,1)".PHP_EOL;
         } else {
-            $conf.= 'exten => t,1,Goto(${CONTEXT},s,1)'.PHP_EOL;
+            $conf.= 'same => n,Goto(${CONTEXT},s,1)'.PHP_EOL;
         }
         $conf.= 'exten => i,1,Goto(${CONTEXT},s,1)'.PHP_EOL;
         return $conf;
