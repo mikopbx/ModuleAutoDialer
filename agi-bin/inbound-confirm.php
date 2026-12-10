@@ -31,6 +31,8 @@
  *   returnmode=gosub|goto — способ возврата в стандартный маршрут (по умолчанию gosub).
  *
  * Если подходящей задачи нет, скрипт ничего не делает, и вызов идёт по маршруту дальше.
+ * Если абонент положил трубку, пока подбиралась задача, строка закрывается как при отбойке
+ * во время опроса — зависшая строка иначе исключила бы номер из обзвона.
  */
 
 use MikoPBX\Core\Asterisk\AGI;
@@ -95,7 +97,22 @@ try {
     $agi->set_variable('M_INBOUND_RET_CTX', (string)($agi->request['agi_context'] ?? ''));
     $agi->set_variable('M_INBOUND_RET_EXTEN', (string)($agi->request['agi_extension'] ?? ''));
     $agi->set_variable('M_INBOUND_RET_PRI', (string)((int)($agi->request['agi_priority'] ?? 0) + 1));
-    $agi->set_variable('CHANNEL(hangup_handler_push)', 'dialer-inbound-hangup,s,1');
+    $handlerPushed = (string)($agi->set_variable('CHANNEL(hangup_handler_push)', 'dialer-inbound-hangup,s,1')['code'] ?? '') === '200';
+    if (!$handlerPushed) {
+        // Абонент положил трубку, пока выполнялся запрос к ConnectorDB: строка уже захвачена,
+        // а обработчик отбойки на повешенный канал не встаёт. Закрываем строку сами, иначе
+        // номер останется в InboundPolling и обзвон по нему не состоится.
+        Util::sysLogMsg($syslogTag, 'Номер ' . $phoneId . ': вызов завершён до начала опроса, строка задачи ' . $context['taskId'] . ' закрывается');
+        ConnectorDB::invoke(ConnectorDB::FUNC_SAVE_STATE, [ConnectorDB::EVENT_END_CALL, $phone, (string)$context['taskId'], [
+            'ID'         => $linkedId,
+            'CALL_ID'    => $callId,
+            'TIME'       => time(),
+            'INBOUND'    => '1',
+            'TECH_CAUSE' => '',
+            'ATS_CAUSE'  => '',
+        ]], false);
+        exit(0);
+    }
     Util::sysLogMsg($syslogTag, 'Номер ' . $phoneId . ': задача ' . $context['taskId'] . ', опрос ' . $context['pollingId']);
     $agi->exec('Goto', 'dialer-polling,' . $context['pollingId'] . ',1');
 } catch (\Throwable $e) {

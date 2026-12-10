@@ -121,11 +121,14 @@ mv babel.config.json.bak babel.config.json
 
 `agi-bin/inbound-confirm.php` подключается вручную в подконтексте провайдера (`[<контекст>-custom]`, вызывается ядром через `GosubIf`). Скрипт ищет по номеру звонящего незакрытую строку в задаче со `state` 0 или 2, с опросом из аргумента `polling=` и сегодняшней датой в `params.speach` (`Lib/InboundDepartureDate.php`), захватывает её через `ConnectorDB::invoke('startInboundPolling', ...)` и делает `Goto(dialer-polling,{id},1)` с `M_TASK_ID`, `M_OUT_NUMBER`, `M_PARAMS`, `M_INBOUND=1`.
 
-- Строка в состоянии `InboundPolling` закрывается с `SUCCESS_POLLING` при любом исходе (ответ, клавиша `2`, три повтора, отбойка); новая попытка не создаётся
+- Строка в состоянии `InboundPolling` закрывается с `SUCCESS_POLLING` при любом исходе (ответ, клавиша `2`, три повтора, отбойка); новая попытка не создаётся. Ветка «остальные номера клиента» сохраняется: после закрытия inbound-строки с результатом `SUCCESS*` другие открытые номера этого клиента в задаче закрываются с `SUCCESS_ANOTHER_PHONE`
 - Ответы опроса хранятся с префиксом `-` у `questionCrmId` (`agi-bin/saveResult.php`), чтобы 1С показал решение пассажира
 - Клавиша `2`, таймаут после трёх воспроизведений и три неверные клавиши возвращают вызов в стандартный маршрут (`dialer-inbound-return` → `Return()`)
-- Все добавленные строки диалплана защищены условием по `M_INBOUND` — для исходящего обзвона поведение не меняется
-- Если номер есть в нескольких подходящих задачах, закрываются все, ответы копируются под каждую (`ConnectorDB::finishInboundSiblings()`)
+- `RETRY_COUNTER` у опроса общий, но для входящего вызова он сбрасывается перед каждым переходом к другому вопросу (`nextQuestion`, `defPress` по таймауту) — иначе второй вопрос недополучал бы воспроизведения
+- `dialer-inbound-return` после закрытия строки снимает с канала `M_TASK_ID`, `M_INBOUND`, `M_OUT_NUMBER`, `M_PARAMS`: с `M_TASK_ID` возвращённый вызов исходящий маршрут принял бы за обзвон (`generateOutRoutAfterDialContext`). Обработчик отбойки `dialer-inbound-hangup` остаётся на канале и при пустом `M_TASK_ID` сразу завершается
+- Добавленные ветвления диалплана защищены условием по `M_INBOUND` — для исходящего обзвона поведение не меняется (незащищён только `Set(RETRY_COUNTER=0)` на входе в опрос — для исходящего это пустая операция)
+- Если абонент положил трубку, пока `inbound-confirm.php` захватывал строку, обработчик отбойки на канал уже не встаёт: скрипт проверяет код ответа и сам отправляет `EVENT_END_CALL`, иначе строка осталась бы `InboundPolling`
+- Если номер есть в нескольких подходящих задачах, закрываются все, ответы копируются под каждую (`ConnectorDB::finishInboundSiblings()`, сохранение с повторами через `saveWithRetry()`)
 
 ### Группировка номеров по клиенту
 
@@ -287,11 +290,13 @@ mv babel.config.json.bak babel.config.json
 3. **Автоочистка** (`ConnectorDB::resetStuckCallFiles()`): вызывается перед каждым `getSliceTask()`. Сбрасывает записи в переходных состояниях, зависшие дольше таймаута:
    - `CreateCallFile` → 120с (Asterisk забирает call-файл за секунды)
    - `endCall` → 300с (вызов уже завершён, но не закрыт — после fallback-фикса не должно случаться)
+   - `InboundPolling` → 900с (`resetStuckInbound()`): строка входящего вызова после потери событий. Открытой она может быть только пока идёт опрос. Есть ответы опроса с её `linkedId` — закрывается `SUCCESS_POLLING` вместе со строками того же вызова в других задачах; ответов нет — пассажира не опросили, строка возвращается в `CreateTask`, и номер обзванивает робот
    - Активные состояния (`afterDialOut`, `startDial`, `EVENT_POLLING`) — **не трогаются**, вызов может длиться долго
 
 ### Asterisk-переменные канала
 
 - `__M_*` (наследуемые через bridge): `M_TASK_ID`, `M_OUT_NUMBER`, `M_EXTEN_TYPE`, `M_PARAMS`
+- `M_INBOUND`, `M_INBOUND_RET_MODE`, `M_INBOUND_RET_CTX/EXTEN/PRI` — только входящий вызов (`agi-bin/inbound-confirm.php`), канальные, не наследуются; кроме `M_INBOUND_RET_*`, снимаются в `dialer-inbound-return`
 - `pt1c_*` — проприетарные переменные MikoPBX
 
 ## Соглашения
@@ -439,8 +444,8 @@ tests/
     test-time-offset-api.php — хранение TimeOffset через REST API
     test-time-offset-selection.php — выбор допустимого номера через Worker
     test-inbound-departure-date.php — разбор даты отправления из params.speach (локально или на PBX)
-    test-inbound-start.php — захват строки задачи для входящего вызова (PBX)
-    test-inbound-dialplan.php — контексты и строки диалплана входящего вызова (PBX)
+    test-inbound-start.php — захват строки задачи для входящего вызова и возврат зависших строк в работу (PBX)
+    test-inbound-dialplan.php — контексты и строки диалплана входящего вызова, сброс счётчика повторов на переходе к вопросу (PBX)
   e2e/
     test-basic-call.php      — базовый исходящий звонок
     test-callback.php        — callback-режим (isCallback=1)

@@ -175,12 +175,20 @@ class AutoDialerConf extends ConfigClass
                 'exten => s,1,NoOp(--- возврат в стандартный маршрут ---)'.PHP_EOL."\t".
                 'same => n,Set(TIMEOUT(absolute)=0)'.PHP_EOL."\t".
                 $this->getAgiActionCmd(ConnectorDB::EVENT_POLLING_END).PHP_EOL."\t".
+                // Строка задачи уже закрыта — переменные опроса больше не нужны. С M_TASK_ID возвращённый
+                // вызов исходящий маршрут принял бы за обзвон (generateOutRoutAfterDialContext).
+                'same => n,Set(M_TASK_ID=)'.PHP_EOL."\t".
+                'same => n,Set(M_INBOUND=)'.PHP_EOL."\t".
+                'same => n,Set(M_OUT_NUMBER=)'.PHP_EOL."\t".
+                'same => n,Set(M_PARAMS=)'.PHP_EOL."\t".
                 'same => n,ExecIf($["${M_INBOUND_RET_MODE}" == "goto"]?Goto(${M_INBOUND_RET_CTX},${M_INBOUND_RET_EXTEN},${M_INBOUND_RET_PRI}))'.PHP_EOL."\t".
                 'same => n,Return()'.PHP_EOL.
                 'same => n,Hangup()'.PHP_EOL.PHP_EOL.
 
                 '[dialer-inbound-hangup]'.PHP_EOL.
                 'exten => s,1,NoOp()'.PHP_EOL."\t".
+                // После возврата в стандартный маршрут M_TASK_ID пуст: строка закрыта в dialer-inbound-return.
+                'same => n,ExecIf($["${M_TASK_ID}x" == "x"]?return)'.PHP_EOL."\t".
                 $this->getAgiActionCmd(ConnectorDB::EVENT_END_CALL).PHP_EOL."\t".
                 'same => n,return'.PHP_EOL.PHP_EOL.
             $this->genPollingContexts();
@@ -381,6 +389,9 @@ class AutoDialerConf extends ConfigClass
                 continue;
             }
             if($actionData->nextQuestion !== null && $actionData->nextQuestion !== ''){
+                // Входящий вызов: счётчик повторов начинается заново на каждом вопросе, иначе следующий вопрос
+                // недополучит воспроизведения после первого. Для исходящего обзвона счётчик общий, как раньше.
+                $conf.= 'same => n,ExecIf($["${M_INBOUND}x" != "x"]?Set(RETRY_COUNTER=0))'.PHP_EOL."\t";
                 $conf.= "same => n,Goto(dialer-polling-$pollingDataId-$actionData->nextQuestion,s,1)".PHP_EOL."\t";
             }else{
                 $conf.= $this->getAgiActionCmd(ConnectorDB::EVENT_POLLING_END).PHP_EOL."\t";
@@ -397,6 +408,8 @@ class AutoDialerConf extends ConfigClass
         // Входящий вызов: после третьего ожидания без ответа — возврат в стандартный маршрут.
         $conf.= 'exten => t,1,ExecIf($["${M_INBOUND}x" != "x" && ${RETRY_COUNTER} >= 3]?Goto(dialer-inbound-return,s,1))'.PHP_EOL;
         if ($defPress !== '') {
+            // Входящий вызов: вопрос покидается без ответа — счётчик повторов начинается заново.
+            $conf.= 'same => n,ExecIf($["${M_INBOUND}x" != "x"]?Set(RETRY_COUNTER=0))'.PHP_EOL."\t";
             $conf.= "same => n,Goto(dialer-polling-$pollingDataId-$defPress,s,1)".PHP_EOL;
         } else {
             $conf.= 'same => n,Goto(${CONTEXT},s,1)'.PHP_EOL;

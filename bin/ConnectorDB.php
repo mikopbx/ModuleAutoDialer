@@ -535,21 +535,7 @@ class ConnectorDB extends WorkerBase
             }
         }elseif (strpos($taskRow->result ?? '', self::RESULT_SUCCESS) === 0 && !empty($taskRow->clientId)){
             // Stop calls to other phone numbers of this client.
-            $clientsRows = TaskResults::find([
-                'taskId = :taskId: AND clientId = :clientId: AND closeTime = 0 AND state = :state:',
-                'bind' => [
-                    'taskId'   => $taskRow->taskId,
-                    'clientId' => $taskRow->clientId,
-                    'state'    => self::EVENT_CREATE_TASK,
-                ]
-            ]);
-            foreach ($clientsRows as $clientRow){
-                $clientRow->state     = self::RESULT_SUCCESS_ANOTHER_PHONE;
-                $clientRow->result    = self::RESULT_SUCCESS_ANOTHER_PHONE;
-                $clientRow->closeTime =  $taskRow->closeTime;
-                $clientRow->changeTime = time();
-                $clientRow->save();
-            }
+            $this->closeClientOtherPhones($taskRow);
         }
         if($result && $isInboundRow && !empty($taskRow->result)){
             $this->finishInboundSiblings($taskRow);
@@ -558,8 +544,41 @@ class ConnectorDB extends WorkerBase
     }
 
     /**
+     * Закрывает остальные открытые номера того же клиента в задаче строки (SUCCESS_ANOTHER_PHONE):
+     * пассажир на связи, обзванивать другие его номера не нужно. Применяется и к основной строке,
+     * и к строкам-сиблингам в других задачах.
+     * @param TaskResults $taskRow закрытая строка с результатом SUCCESS*
+     * @return void
+     */
+    private function closeClientOtherPhones(TaskResults $taskRow): void
+    {
+        if(strpos($taskRow->result ?? '', self::RESULT_SUCCESS) !== 0 || empty($taskRow->clientId)){
+            return;
+        }
+        $clientsRows = TaskResults::find([
+            'taskId = :taskId: AND clientId = :clientId: AND closeTime = 0 AND state = :state:',
+            'bind' => [
+                'taskId'   => $taskRow->taskId,
+                'clientId' => $taskRow->clientId,
+                'state'    => self::EVENT_CREATE_TASK,
+            ]
+        ]);
+        foreach ($clientsRows as $clientRow){
+            $clientRow->state      = self::RESULT_SUCCESS_ANOTHER_PHONE;
+            $clientRow->result     = self::RESULT_SUCCESS_ANOTHER_PHONE;
+            $clientRow->closeTime  = $taskRow->closeTime;
+            $clientRow->changeTime = time();
+            if(!$this->saveWithRetry($clientRow)){
+                $this->logger->writeError(['action' => __FUNCTION__, 'state' => 'Fail close another phone of the client', 'taskId' => $clientRow->taskId, 'phoneId' => $clientRow->phoneId]);
+            }
+        }
+    }
+
+    /**
      * Закрывает строки этого же номера в остальных задачах, захваченных входящим вызовом,
-     * и переносит ответы опроса под эти задачи.
+     * и переносит ответы опроса под эти задачи. Ответы копируются и под задачу самой строки:
+     * при восстановлении зависших строк первой может обрабатываться не та задача, под которой
+     * записаны ответы.
      * @param TaskResults $taskRow
      * @return void
      */
@@ -568,6 +587,12 @@ class ConnectorDB extends WorkerBase
         if(empty($taskRow->linkedId)){
             return;
         }
+        // Ответы вызова читаем один раз и материализуем: ниже в m_PolingResults добавляются
+        // копии, и ленивый курсор по той же таблице мог бы их подхватить или потерять.
+        $answers = PolingResults::find([
+            'conditions' => 'phoneId = :phoneId: AND linkedId = :linkedId:',
+            'bind' => ['phoneId' => $taskRow->phoneId, 'linkedId' => $taskRow->linkedId],
+        ])->toArray();
         // Поиск по phoneId использует индекс; в состоянии InboundPolling у номера — строки одного вызова.
         $siblings = TaskResults::find([
             'conditions' => 'phoneId = :phoneId: AND state = :state: AND closeTime = 0 AND id <> :id:',
@@ -577,40 +602,125 @@ class ConnectorDB extends WorkerBase
                 'id'      => $taskRow->id,
             ],
         ]);
-        $answers = null;
         foreach ($siblings as $sibling){
             if($sibling->linkedId !== $taskRow->linkedId){
+                continue;
+            }
+            // Сначала копии ответов, затем закрытие строки: если копирование не удалось, строка
+            // остаётся открытой, и resetStuckInbound() повторит попытку (копирование идемпотентно).
+            // Закрывать строку без ответов нельзя — потеря была бы невосстановима.
+            if(!$this->copyInboundAnswers($answers, (int)$sibling->taskId)){
+                $this->logger->writeError(['action' => __FUNCTION__, 'state' => 'Fail copy answers, sibling left open', 'taskId' => $sibling->taskId, 'phoneId' => $sibling->phoneId]);
                 continue;
             }
             $sibling->state      = $taskRow->state;
             $sibling->result     = $taskRow->result;
             $sibling->closeTime  = $taskRow->closeTime;
             $sibling->changeTime = microtime(true);
-            if(!$sibling->save()){
+            if(!$this->saveWithRetry($sibling)){
+                // Без записи в журнале такая строка осталась бы InboundPolling незамеченной
+                // до resetStuckInbound().
+                $this->logger->writeError(['action' => __FUNCTION__, 'state' => 'Fail close inbound row of another task', 'taskId' => $sibling->taskId, 'phoneId' => $sibling->phoneId]);
                 continue;
             }
-            if($answers === null){
-                $answers = PolingResults::find([
-                    'conditions' => 'phoneId = :phoneId: AND linkedId = :linkedId:',
-                    'bind' => ['phoneId' => $taskRow->phoneId, 'linkedId' => $taskRow->linkedId],
-                ]);
-            }
-            foreach ($answers as $answer){
-                if((int)$answer->taskId === (int)$sibling->taskId){
-                    continue;
-                }
-                $copy = new PolingResults();
-                foreach ($answer->toArray() as $key => $value){
-                    if('id' === $key){
-                        continue;
-                    }
-                    $copy->writeAttribute($key, $value);
-                }
-                $copy->taskId     = $sibling->taskId;
-                $copy->changeTime = microtime(true);
-                $copy->save();
+            // Другие номера этого клиента в задаче-сиблинге тоже не обзваниваем.
+            $this->closeClientOtherPhones($sibling);
+        }
+        $this->copyInboundAnswers($answers, (int)$taskRow->taskId);
+    }
+
+    /**
+     * Копирует ответы опроса вызова под задачу, пропуская те, что уже ей принадлежат.
+     * Идемпотентно: ответы различаются только id/taskId/changeTime, поэтому сигнатура без этих
+     * полей совпадает у оригинала и его копий — повторное восстановление не плодит дубли.
+     * @param array $answers строки m_PolingResults этого вызова (toArray)
+     * @param int $taskId
+     * @return bool удалось ли сохранить все копии (true, если копировать нечего)
+     */
+    private function copyInboundAnswers(array $answers, int $taskId): bool
+    {
+        $ok = true;
+        $present = [];
+        foreach ($answers as $answer){
+            if((int)$answer['taskId'] === $taskId){
+                $present[$this->inboundAnswerKey($answer)] = true;
             }
         }
+        foreach ($answers as $answer){
+            if((int)$answer['taskId'] === $taskId){
+                continue;
+            }
+            $key = $this->inboundAnswerKey($answer);
+            if(isset($present[$key])){
+                continue;
+            }
+            $present[$key] = true;
+            $copy = new PolingResults();
+            foreach ($answer as $k => $value){
+                if('id' === $k){
+                    continue;
+                }
+                $copy->writeAttribute($k, $value);
+            }
+            $copy->taskId     = $taskId;
+            $copy->changeTime = microtime(true);
+            if(!$this->saveWithRetry($copy)){
+                $ok = false;
+                $this->logger->writeError(['action' => __FUNCTION__, 'state' => 'Fail copy inbound answer', 'taskId' => $taskId, 'phoneId' => $answer['phoneId'], 'answerId' => $answer['id']]);
+            }
+        }
+
+        return $ok;
+    }
+
+    /**
+     * Сигнатура ответа вызова без id/taskId/changeTime: оригинал и его копии дают одинаковый ключ.
+     * @param array $answer
+     * @return string
+     */
+    private function inboundAnswerKey(array $answer): string
+    {
+        $parts = [];
+        foreach ($answer as $key => $value){
+            if(in_array($key, ['id', 'taskId', 'changeTime'], true)){
+                continue;
+            }
+            $parts[] = $key . '=' . (string)$value;
+        }
+
+        return implode('|', $parts);
+    }
+
+    /**
+     * Сохраняет модель с несколькими попытками — так же, как основную строку задачи в saveStateData().
+     * Ошибка БД (например, блокировка) приходит исключением, а не возвратом false, поэтому ловим
+     * и то и другое; повтор имеет смысл только для временных ошибок.
+     * @param \Phalcon\Mvc\ModelInterface $model
+     * @return bool
+     */
+    private function saveWithRetry($model): bool
+    {
+        $result = false;
+        $error  = '';
+        for ($i = 1; $i <= 5; $i++) {
+            try {
+                $result = $model->save();
+            } catch (\Throwable $e) {
+                $result = false;
+                $error  = $e->getMessage();
+            }
+            if ($result) {
+                break;
+            }
+            if ($i < 5) {
+                usleep(300000);
+            }
+        }
+        if (!$result) {
+            $this->logger->writeError(['action' => __FUNCTION__, 'state' => 'Fail save model', 'model' => get_class($model), 'error' => $error]);
+        }
+
+        return $result;
     }
 
     /**
@@ -677,6 +787,7 @@ class ConnectorDB extends WorkerBase
      * Сброс зависших записей, которые не были корректно закрыты.
      * CreateCallFile — переходное состояние (Asterisk забирает call-файл за секунды), таймаут 120с.
      * Остальные активные состояния — вызов может идти долго, таймаут 1 час как страховка.
+     * InboundPolling — строка входящего вызова после потери событий, таймаут 900с (resetStuckInbound).
      */
     private function resetStuckCallFiles(): void
     {
@@ -684,6 +795,8 @@ class ConnectorDB extends WorkerBase
         $this->doResetStuck(self::EVENT_CREATE_CALL_FILE, 120);
         // Остальные состояния — длинный таймаут, вызов мог идти долго.
         $this->doResetStuck(self::EVENT_END_CALL, 300);
+        // Строка входящего вызова, оставшаяся открытой после потери событий.
+        $this->resetStuckInbound(900);
     }
 
     /**
@@ -711,6 +824,107 @@ class ConnectorDB extends WorkerBase
             $row->closeTime  = time();
             $row->changeTime = time();
             $row->save();
+        }
+    }
+
+    /**
+     * Возвращает в работу строки, захваченные входящим вызовом (agi-bin/inbound-confirm.php)
+     * и оставшиеся открытыми после потери событий: АТС перезапущена во время опроса,
+     * абонент положил трубку, пока выполнялся захват, ошибка сохранения.
+     *
+     * Открытой такая строка может быть только пока идёт вызов: первый вопрос ограничен
+     * TIMEOUT(absolute)=120, остальные — тремя воспроизведениями, отбойку закрывает
+     * обработчик канала. Поэтому строка старше $timeout секунд — зависшая.
+     *
+     * Ответы опроса записаны — строка закрывается обычным путём завершения опроса
+     * (saveStateData): вместе с ней закрываются строки того же вызова в других задачах и
+     * остальные номера клиента. Ответов нет — пассажира не опросили, строка возвращается
+     * в очередь обзвона.
+     *
+     * @param int $timeout
+     * @return void
+     */
+    private function resetStuckInbound(int $timeout): void
+    {
+        $cutoff = time() - $timeout;
+        // Сначала только id: закрытие строки тянет за собой строки того же вызова в других
+        // задачах, а менять строки, ещё не посещённые курсором, нельзя — Phalcon отдаст null.
+        $stuckIds = array_column(TaskResults::find([
+            'conditions' => 'state = :state: AND closeTime = 0 AND changeTime < :cutoff:',
+            'columns'    => 'id',
+            'bind'       => [
+                'state'  => self::EVENT_INBOUND_POLLING,
+                'cutoff' => $cutoff,
+            ]
+        ])->toArray(), 'id');
+        foreach ($stuckIds as $stuckId) {
+            $row = TaskResults::findFirst((int)$stuckId);
+            if (!$row || $row->state !== self::EVENT_INBOUND_POLLING || (int)$row->closeTime !== 0) {
+                // Строку уже закрыли вместе с первой строкой этого вызова.
+                continue;
+            }
+            $latestAnswer = null;
+            $latestTs = 0.0;
+            $callAnswers = [];
+            if (!empty($row->linkedId)) {
+                // Свежесть считаем только по оригиналам ответов: копии, созданные восстановлением,
+                // получают текущий changeTime и не должны приниматься за активность живого вызова.
+                // Оригинал — первое вхождение сигнатуры при обходе по id (копия вставляется позже).
+                $seenKeys = [];
+                $callAnswers = PolingResults::find([
+                    'conditions' => 'phoneId = :phoneId: AND linkedId = :linkedId:',
+                    'bind'       => ['phoneId' => $row->phoneId, 'linkedId' => $row->linkedId],
+                    'order'      => 'id ASC',
+                ])->toArray();
+                foreach ($callAnswers as $a) {
+                    $k = $this->inboundAnswerKey($a);
+                    if (isset($seenKeys[$k])) {
+                        continue;
+                    }
+                    $seenKeys[$k] = true;
+                    $latestAnswer = $latestAnswer ?? $a;
+                    $latestTs = max($latestTs, (float)$a['changeTime']);
+                }
+            }
+            $this->logger->writeInfo([
+                'action'     => 'resetStuckInbound',
+                'taskId'     => $row->taskId,
+                'phone'      => $row->phone,
+                'linkedId'   => $row->linkedId,
+                'answered'   => $latestAnswer ? 1 : 0,
+                'stuckSince' => date('Y-m-d H:i:s', (int)$row->changeTime),
+            ]);
+            if ($latestAnswer && $latestTs >= $cutoff) {
+                // Ответ ещё свежий — вызов, вероятно, идёт; строку закроет его завершение.
+                continue;
+            }
+            if ($latestAnswer) {
+                // Пассажир ответил, но событие завершения потеряно. Сначала копии ответов под задачу
+                // строки, затем закрытие: если копирование не удалось, строка остаётся открытой и
+                // следующий проход повторит (копирование идемпотентно). Закрывать без ответов нельзя.
+                // $callAnswers уже прочитан выше (для защиты по свежести) — повторно не запрашиваем.
+                if (!$this->copyInboundAnswers($callAnswers, (int)$row->taskId)) {
+                    $this->logger->writeError(['action' => 'resetStuckInbound', 'state' => 'Fail copy answers, row left open', 'taskId' => $row->taskId, 'phoneId' => $row->phoneId]);
+                    continue;
+                }
+                // Закрываем обычным путём. Передаём phoneId, а не phone: saveStateData сам выводит
+                // phoneId через getPhoneIndex, и для форматированного номера поиск по phone не нашёл бы строку.
+                $this->saveStateData(self::EVENT_POLLING_END, $row->phoneId, $row->taskId, [
+                    'INBOUND' => '1',
+                    'ID'      => $row->linkedId,
+                    'CALL_ID' => $row->verboseCallId,
+                    'TIME'    => time(),
+                ]);
+                continue;
+            }
+            // Пассажира не опросили — номер снова в очереди обзвона.
+            $row->state         = self::EVENT_CREATE_TASK;
+            $row->result        = '';
+            $row->linkedId      = '';
+            $row->verboseCallId = '';
+            $row->closeTime     = 0;
+            $row->changeTime    = time();
+            $this->saveWithRetry($row);
         }
     }
 
@@ -1385,6 +1599,7 @@ class ConnectorDB extends WorkerBase
                 }
                 if (!$claimed) {
                     // Все попытки исчерпаны — создаём строку для входящего вызова.
+                    // timeCallAllow = 0: строка сразу захвачена, в отборе на обзвон не участвует.
                     $latest = end($taskRows);
                     $this->moduleDb->execute(
                         'INSERT INTO m_TaskResults (taskId, phoneId, phone, clientId, params, state, result, linkedId,'
@@ -1403,7 +1618,7 @@ class ConnectorDB extends WorkerBase
                             microtime(true),
                             0,
                             max(array_column($taskRows, 'attemptNumber')) + 1,
-                            (int)$latest['timeCallAllow'],
+                            0,
                             $latest['timeOffsetMinutes'],
                         ]
                     );

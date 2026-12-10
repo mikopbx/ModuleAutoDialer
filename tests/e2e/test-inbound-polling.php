@@ -48,6 +48,7 @@ $entryExt = '7770071';
 $subExt = '7770072';
 $pollingId = '';
 $tasksToDelete = [];
+$createdAppIds = [];
 
 $months = [1 => 'января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
 $speach = static function (string $modifier) use ($months): string {
@@ -55,7 +56,13 @@ $speach = static function (string $modifier) use ($months): string {
     return $date->format('j ') . $months[(int)$date->format('n')] . $date->format(' Y') . ' г. 12:00:00';
 };
 
-$createApp = static function (string $extension, string $name, string $logic): void {
+$createApp = static function (string $extension, string $name, string $logic) use (&$createdAppIds): void {
+    // Расширение должно быть свободно: SaveRecord с занятым расширением перезаписал бы чужое приложение.
+    $existing = DialplanApplications::findFirst("extension='{$extension}'");
+    assertTrue($existing === null, "Extension {$extension} is free before setup");
+    if ($existing !== null) {
+        return;
+    }
     $res = SaveRecordAction::main([
         'name' => $name,
         'extension' => $extension,
@@ -67,22 +74,23 @@ $createApp = static function (string $extension, string $name, string $logic): v
         echo '  Messages: ' . json_encode($res->messages, JSON_UNESCAPED_UNICODE) . PHP_EOL;
     }
     assertTrue($res->success, "Dialplan application {$extension} saved");
+    if ($res->success) {
+        $app = DialplanApplications::findFirst("extension='{$extension}'");
+        if ($app !== null) {
+            $createdAppIds[] = (string)$app->uniqid;
+        }
+    }
 };
 
-$deleteApps = static function () use ($entryExt, $subExt): void {
+$deleteApps = static function () use (&$createdAppIds): void {
+    // Удаляем только приложения, созданные этим прогоном, а не всё, что стоит на расширениях.
     $deleted = false;
-    foreach ([$entryExt, $subExt] as $extension) {
-        $app = DialplanApplications::findFirst("extension='{$extension}'");
-        if ($app === null) {
-            continue;
-        }
-        $res = DeleteRecordAction::main((string)$app->uniqid);
-        if (!$res->success) {
-            $res = DeleteRecordAction::main((string)$app->id);
-        }
-        assertTrue($res->success, "Dialplan application {$extension} deleted");
+    foreach ($createdAppIds as $uniqid) {
+        $res = DeleteRecordAction::main($uniqid);
+        assertTrue($res->success, "Dialplan application {$uniqid} deleted");
         $deleted = true;
     }
+    $createdAppIds = [];
     if ($deleted) {
         PBX::dialplanReload();
     }

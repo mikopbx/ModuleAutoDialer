@@ -6,6 +6,10 @@
  *
  * Опросы не создаются: используются несуществующие id (999901, 999902), поэтому диалплан
  * не перегенерируется. Задачи на паузе или закрыты — воркер ничего не обзванивает.
+ *
+ * Последние шаги проверяют возврат в работу строк, захваченных и оставшихся открытыми
+ * после потери событий (ConnectorDB::resetStuckInbound): строки искусственно старятся
+ * в базе, сброс запускается через getSliceTask().
  */
 
 require_once 'Globals.php';
@@ -37,6 +41,7 @@ $phones = [
     'G' => '79995550307', // сегодня, попытки исчерпаны
     'H' => '79995550308', // сегодня, две задачи
     'I' => '79995550309', // сегодня, отбойка без ответа
+    'J' => '79995550310', // сегодня, две задачи, зависшие строки
 ];
 
 $months = [1 => 'января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
@@ -134,6 +139,7 @@ $runner->run('Prepare tasks', function () use ($api, $crmPrefix, $bookingPoll, $
         $number($phones['G'], $today),
         $number($phones['H'], $today),
         $number($phones['I'], $today),
+        $number($phones['J'], $today),
     ]);
     $taskIds['T2'] = $make('other', 2, $otherPoll, [
         $number($phones['E'], $today),
@@ -141,6 +147,7 @@ $runner->run('Prepare tasks', function () use ($api, $crmPrefix, $bookingPoll, $
     ]);
     $taskIds['T3'] = $make('closed', 1, $bookingPoll, [$number($phones['F'], $today)]);
     $taskIds['T4'] = $make('second', 2, $bookingPoll, [$number($phones['H'], $today)]);
+    $taskIds['T5'] = $make('stuck', 2, $bookingPoll, [$number($phones['J'], $today)]);
     foreach ($taskIds as $name => $id) {
         assertNotEmpty($id, "Task {$name} created");
     }
@@ -172,23 +179,33 @@ $runner->run('Skips numbers without a match', function () use ($db, $taskIds, $p
     }
     assertEq('departure date is not today', $reasons['B'], 'Tomorrow gives the date reason');
     assertEq('decision already recorded', $reasons['D'], 'Earlier decision gives the decision reason');
-    $rowG = inboundRow($db, $phones['G'], $taskIds['T1']);
-    assertEq('FAIL', $rowG['result'] ?? '', 'Row G untouched');
+    $rowsG = inboundFetchOne(
+        $db,
+        'SELECT COUNT(*) AS cnt FROM m_TaskResults WHERE phoneId = ? AND taskId = ?',
+        [$phoneId($phones['G']), $taskIds['T1']]
+    );
+    assertEq(1, (int)($rowsG['cnt'] ?? 0), 'No new row for G until it is claimed');
     assertEq('CreateTask', inboundRow($db, $phones['E'], $taskIds['T2'])['state'] ?? '', 'Row of another poll untouched');
 });
 
 $runner->run('Creates a row when all attempts are closed', function () use ($db, $taskIds, $phones, $phoneId, $bookingPoll): void {
+    // У прежней строки время обзвона в будущем: у новой должно быть нулевое.
+    $db->execute(
+        'UPDATE m_TaskResults SET timeCallAllow = ? WHERE phoneId = ? AND taskId = ?',
+        [time() + 3600, $phoneId($phones['G']), $taskIds['T1']]
+    );
     $res = ConnectorDB::invoke('startInboundPolling', [$phoneId($phones['G']), $phones['G'], 'linked-g', 'call-g', [$bookingPoll]], true, 15);
     assertEq((int)$taskIds['T1'], (int)($res['taskId'] ?? 0), 'Task T1 selected');
     $rows = inboundFetchAll(
         $db,
-        'SELECT state, result, closeTime, attemptNumber FROM m_TaskResults WHERE phoneId = ? AND taskId = ? ORDER BY id',
+        'SELECT state, result, closeTime, attemptNumber, timeCallAllow FROM m_TaskResults WHERE phoneId = ? AND taskId = ? ORDER BY id',
         [$phoneId($phones['G']), $taskIds['T1']]
     );
     assertEq(2, count($rows), 'Second row created');
     assertEq(ConnectorDB::EVENT_INBOUND_POLLING, $rows[1]['state'] ?? '', 'New row is claimed');
     assertEq(0, (int)($rows[1]['closeTime'] ?? -1), 'New row is open');
     assertEq(2, (int)($rows[1]['attemptNumber'] ?? 0), 'Attempt number grows');
+    assertEq(0, (int)($rows[1]['timeCallAllow'] ?? -1), 'New row is not scheduled for dialing');
 });
 
 $runner->run('Closes the number in every matched task without a retry', function () use ($db, $taskIds, $phones, $linked, $phoneId, $bookingPoll): void {
@@ -257,6 +274,118 @@ $runner->run('Ignores outbound events on a claimed row', function () use ($db, $
     $row = inboundRow($db, $phones['A'], $taskIds['T1']);
     assertEq(ConnectorDB::EVENT_INBOUND_POLLING, $row['state'] ?? '', 'Outbound hangup ignored');
     assertEq(0, (int)($row['closeTime'] ?? -1), 'Row still open');
+});
+
+$runner->run('Closes other phones of the client in every sibling task', function () use ($db, $api, $crmPrefix, $bookingPoll, $today, &$taskIds): void {
+    $passenger = '79995550311';
+    $other     = '79995550312';
+    $client    = 'inbound-client-' . time();
+    $num = static function (string $phone) use ($today, $client): array {
+        return ['number' => $phone, 'clientId' => $client, 'params' => ['speach' => $today]];
+    };
+    $make = static function (string $name) use ($api, $crmPrefix, $bookingPoll, $num, $passenger, $other): string {
+        $response = $api->createTask([
+            'crmId' => $crmPrefix . $name,
+            'name' => 'Inbound ' . $name,
+            'state' => 2,
+            'innerNum' => $bookingPoll,
+            'innerNumType' => 'polling',
+            'maxCountChannels' => 1,
+            'numbers' => [$num($passenger), $num($other)],
+        ]);
+
+        return (string)($response['data']['id'] ?? '');
+    };
+    $taskIds['T6'] = $make('cli-a');
+    $taskIds['T7'] = $make('cli-b');
+    assertNotEmpty($taskIds['T6'], 'Task T6 created');
+    assertNotEmpty($taskIds['T7'], 'Task T7 created');
+
+    $phoneId = substr($passenger, -10);
+    $res = ConnectorDB::invoke('startInboundPolling', [$phoneId, $passenger, 'link-cli', 'call-cli', [$bookingPoll]], true, 15);
+    assertEq((int)$taskIds['T6'], (int)($res['taskId'] ?? 0), 'Task T6 selected');
+    inboundAnswer($taskIds['T6'], $passenger, '-0', 'link-cli');
+    ConnectorDB::invoke('saveStateData', [ConnectorDB::EVENT_POLLING_END, $passenger, $taskIds['T6'], [
+        'ID' => 'link-cli', 'CALL_ID' => 'call-cli', 'TIME' => time(), 'INBOUND' => '1',
+    ]], true, 15);
+
+    foreach (['T6', 'T7'] as $name) {
+        assertEq(ConnectorDB::RESULT_SUCCESS_POLLING, inboundRow($db, $passenger, $taskIds[$name])['result'] ?? '', "Passenger closed in {$name}");
+        assertEq(ConnectorDB::RESULT_SUCCESS_ANOTHER_PHONE, inboundRow($db, $other, $taskIds[$name])['result'] ?? '', "Other client phone closed in {$name}");
+    }
+    $copy = inboundFetchOne(
+        $db,
+        'SELECT COUNT(*) AS cnt FROM m_PolingResults WHERE phoneId = ? AND taskId = ? AND questionCrmId = ?',
+        [$phoneId, $taskIds['T7'], '-0']
+    );
+    assertEq(1, (int)($copy['cnt'] ?? 0), 'Answer copied under the sibling task');
+});
+
+$ageRow = static function (string $phone, array $taskList) use ($db, $phoneId): void {
+    // Стареем открытые строки номера за предел таймаута страховки (900 секунд).
+    $db->execute(
+        'UPDATE m_TaskResults SET changeTime = ? WHERE phoneId = ? AND taskId IN (' . implode(',', array_fill(0, count($taskList), '?')) . ') AND closeTime = 0',
+        array_merge([time() - 1000, $phoneId($phone)], array_map('strval', array_values($taskList)))
+    );
+};
+
+$ageAnswers = static function (string $phone) use ($db, $phoneId): void {
+    // Ответы вызова тоже стареем: свежий ответ означает, что вызов ещё идёт, и страховка его не трогает.
+    $db->execute(
+        'UPDATE m_PolingResults SET changeTime = ? WHERE phoneId = ?',
+        [time() - 1000, $phoneId($phone)]
+    );
+};
+
+$runner->run('Returns a stuck claimed row without answers to the dialing queue', function () use ($db, $taskIds, $phones, $ageRow): void {
+    // Строка A остаётся захваченной с первого шага: событие отбойки потеряно, ответов нет.
+    $ageRow($phones['A'], [$taskIds['T1']]);
+    // resetStuckCallFiles() выполняется внутри getSliceTask().
+    ConnectorDB::invoke('getSliceTask', [], true, 15);
+    $row = inboundRow($db, $phones['A'], $taskIds['T1']);
+    assertEq(ConnectorDB::EVENT_CREATE_TASK, $row['state'] ?? '', 'Stuck row is back in the dialing queue');
+    assertEq(0, (int)($row['closeTime'] ?? -1), 'Row stays open');
+    assertTrue(empty($row['result']), 'No result: the passenger was not polled');
+});
+
+$runner->run('Keeps a fresh claimed row and closes a stuck row with answers', function () use ($db, $taskIds, $phones, $phoneId, $bookingPoll, $ageRow, $ageAnswers): void {
+    // J только что захвачен — его строки не зависшие.
+    $res = ConnectorDB::invoke('startInboundPolling', [$phoneId($phones['J']), $phones['J'], 'link-j', 'call-j', [$bookingPoll]], true, 15);
+    assertEq((int)$taskIds['T1'], (int)($res['taskId'] ?? 0), 'Task T1 selected for J');
+    assertEq(ConnectorDB::EVENT_INBOUND_POLLING, inboundRow($db, $phones['J'], $taskIds['T5'])['state'] ?? '', 'Row in the second task claimed');
+
+    // У G вторая строка захвачена на шаге «Creates a row»; ответ опроса записан.
+    inboundAnswer($taskIds['T1'], $phones['G'], '-0', 'linked-g');
+    $ageRow($phones['G'], [$taskIds['T1']]);
+    $ageAnswers($phones['G']);
+    ConnectorDB::invoke('getSliceTask', [], true, 15);
+
+    $row = inboundRow($db, $phones['G'], $taskIds['T1']);
+    assertEq(ConnectorDB::RESULT_SUCCESS_POLLING, $row['result'] ?? '', 'Stuck row with an answer is closed');
+    assertTrue((int)($row['closeTime'] ?? 0) > 0, 'closeTime set');
+    foreach (['T1', 'T5'] as $name) {
+        assertEq(ConnectorDB::EVENT_INBOUND_POLLING, inboundRow($db, $phones['J'], $taskIds[$name])['state'] ?? '', "Fresh row in {$name} is not touched");
+    }
+});
+
+$runner->run('Closes stuck rows of one call in every task and copies the answers', function () use ($db, $taskIds, $phones, $ageRow, $ageAnswers): void {
+    // Ответ записан под второй задачей (T5), а первой в выборке идёт строка T1 — проверяем,
+    // что ответы попадут и под задачу обрабатываемой строки, а не только под владельца.
+    inboundAnswer($taskIds['T5'], $phones['J'], '-0', 'link-j');
+    $ageRow($phones['J'], [$taskIds['T1'], $taskIds['T5']]);
+    $ageAnswers($phones['J']);
+    ConnectorDB::invoke('getSliceTask', [], true, 15);
+    foreach (['T1', 'T5'] as $name) {
+        $row = inboundRow($db, $phones['J'], $taskIds[$name]);
+        assertEq(ConnectorDB::RESULT_SUCCESS_POLLING, $row['result'] ?? '', "Stuck row closed in {$name}");
+        assertTrue((int)($row['closeTime'] ?? 0) > 0, "closeTime set in {$name}");
+        $copy = inboundFetchOne(
+            $db,
+            'SELECT COUNT(*) AS cnt FROM m_PolingResults WHERE phoneId = ? AND taskId = ? AND questionCrmId = ?',
+            [substr($phones['J'], -10), $taskIds[$name], '-0']
+        );
+        assertEq(1, (int)($copy['cnt'] ?? 0), "Answer present under {$name}");
+    }
 });
 
 $runner->run('Cleanup', function () use ($api, $db, $taskIds): void {

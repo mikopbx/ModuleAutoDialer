@@ -97,6 +97,13 @@ Outbound dialing, outbound polls and the generic inbound extension routing
 
 6. `AGI::exec('Goto', "dialer-polling,{pollingId},1")`.
 
+The result of the hangup handler push is checked. The row is claimed by the IPC request, and
+the handler is pushed only afterwards: if the caller hung up in between, the handler cannot be
+pushed onto the dead channel (Asterisk answers with a code other than `200`) and nobody would
+send `EVENT_END_CALL`. In that case the script sends `EVENT_END_CALL` itself (`INBOUND=1`,
+without waiting for the answer) and exits. `resetStuckInbound()` covers the cases where the
+script itself has no chance to run.
+
 The script logs its decision (found, or the reason for "not found") through
 `Util::sysLogMsg`, as the other AGI scripts do.
 
@@ -145,12 +152,36 @@ the date with the current PBX date (`PBXTimezone`).
 - `EVENT_POLLING_END` closes the row as today (`SUCCESS_POLLING`).
 - `EVENT_END_CALL` on an open inbound row sets `SUCCESS_POLLING` instead of `FAIL_POLLING`
   ("the passenger was reached").
-- The retry branch and the "other phones of the client" branch are skipped for inbound rows.
+- The retry branch is skipped for inbound rows. The "other phones of the client" branch is
+  kept: once the inbound row is closed with a `SUCCESS*` result, the other open rows of the
+  same client in the task are closed with `SUCCESS_ANOTHER_PHONE`, as after a usual
+  answered call — the robot must not call them and record a second decision. The same closure
+  (`closeClientOtherPhones()`) is applied to every sibling task, not only the primary one.
 - After an inbound row is saved with a result, `finishInboundSiblings($taskRow)` closes
   every row with the same `linkedId` in `InboundPolling` and copies the call's
-  `PolingResults` rows under the sibling task ids. The answers are already stored at that
-  moment: `saveResult.php` and `change-state-task.php` publish to the same Beanstalk tube in
-  order.
+  `PolingResults` rows under the sibling task ids — and under the row's own task id, because on
+  recovery the row processed first may not be the one that owns the answers. The copy is
+  idempotent: answers are matched by a signature without `id`/`taskId`/`changeTime`, so an
+  original and its copies are one answer and a repeated recovery does not multiply them. The
+  answers are already stored at that moment: `saveResult.php` and `change-state-task.php`
+  publish to the same Beanstalk tube in order. Sibling rows and answer copies are saved with the
+  retry loop of the main row (`saveWithRetry()`, which also catches a DB exception such as a
+  lock); a failed save is written to the log instead of being dropped. A sibling is closed only
+  after its answers are copied (`copyInboundAnswers()` reports success); otherwise it stays open
+  for `resetStuckInbound()` to retry.
+- `resetStuckCallFiles()` also runs `resetStuckInbound(900)`. An open `InboundPolling` row
+  older than 15 minutes means lost events (PBX restarted during the poll, the caller hung up
+  while the row was being claimed, a failed save). The rows are selected by id and re-fetched
+  one by one (closing a row also closes the rows of the same call in the other tasks, and a
+  lazy cursor must not be iterated while rows ahead of it change). If the newest ORIGINAL answer
+  of the call is still fresh, the call is probably ongoing and the row is left alone (copies made
+  by an earlier recovery pass are ignored, so they do not delay the next pass). Otherwise, with
+  answers stored for its `linkedId` the row is closed through the normal `saveStateData`
+  (`EVENT_POLLING_END`, `INBOUND=1`): the row, the other phones of the client and the sibling
+  rows are all finished, and the answers are copied under every task of the call — including
+  the task of the row processed first, which on recovery may not be the one that owns the
+  answers. Without answers the passenger was not polled, and the row returns to `CreateTask`,
+  so the robot dials it.
 
 ### `agi-bin/change-state-task.php`
 
@@ -176,6 +207,13 @@ Outbound calls have no `M_INBOUND`, so every added line is inert for them.
   ```
   `RETRY_COUNTER` grows on every playback, so the third invalid input or the third timeout
   leaves the poll before a fourth play.
+- **Retry counter of a question.** `RETRY_COUNTER` is shared by all questions of a poll. For
+  an inbound call it starts anew before every jump to another question (an action with
+  `nextQuestion`, or `defPress` on timeout), otherwise the second question would lose plays:
+  ```
+  same => n,ExecIf($["${M_INBOUND}x" != "x"]?Set(RETRY_COUNTER=0))
+  ```
+  Outbound calls keep the counter common to the whole poll.
 - **Timeout.** `exten => t` gets a first priority:
   ```
   exten => t,1,ExecIf($["${M_INBOUND}x" != "x" && ${RETRY_COUNTER} >= 3]?Goto(dialer-inbound-return,s,1))
@@ -187,15 +225,24 @@ Outbound calls have no `M_INBOUND`, so every added line is inert for them.
   exten => s,1,NoOp(--- возврат в стандартный маршрут ---)
    same => n,Set(TIMEOUT(absolute)=0)
    same => n,AGI(<moduleDir>/agi-bin/change-state-task.php,EVENT_POLLING_END)
+   same => n,Set(M_TASK_ID=)
+   same => n,Set(M_INBOUND=)
+   same => n,Set(M_OUT_NUMBER=)
+   same => n,Set(M_PARAMS=)
    same => n,ExecIf($["${M_INBOUND_RET_MODE}" == "goto"]?Goto(${M_INBOUND_RET_CTX},${M_INBOUND_RET_EXTEN},${M_INBOUND_RET_PRI}))
    same => n,Return()
    same => n,Hangup()
 
   [dialer-inbound-hangup]
   exten => s,1,NoOp()
+   same => n,ExecIf($["${M_TASK_ID}x" == "x"]?return)
    same => n,AGI(<moduleDir>/agi-bin/change-state-task.php,EVENT_END_CALL)
    same => n,return
   ```
+  The variables are cleared once the row is closed: a returned call that keeps `M_TASK_ID`
+  is taken for a dialer call by `generateOutRoutAfterDialContext()` in the outgoing routes.
+  The hangup handler stays on the channel for the rest of the call; with an empty `M_TASK_ID`
+  it exits at once.
 
 ## Tests
 
@@ -203,7 +250,14 @@ Outbound calls have no `M_INBOUND`, so every added line is inert for them.
   month names, invalid and empty values.
 - `tests/unit/test-inbound-start.php` — on the PBX: tasks in states 0, 1, 2; a poll in and
   out of the allow-list; `speach` for today, yesterday and an unparsable value; an earlier
-  decision; a closed row (a new row is created); two tasks (the first runs, both close).
+  decision; a closed row (a new row is created with `timeCallAllow = 0`); two tasks (the first
+  runs, both close); a stuck claimed row: without answers it returns to the queue, with
+  answers it is closed together with the rows of the same call in the other tasks and the
+  answers are copied; a fresh claimed row is not touched.
+- `tests/unit/test-inbound-dialplan.php` — on the PBX: the contexts are parsed as blocks;
+  the return context closes the row and then clears the dialer variables; the hangup handler
+  checks `M_TASK_ID` before the AGI; key `2` and the timeout return are injected; every jump
+  to another question starts the retry counter anew.
 - `tests/e2e/test-inbound-polling.php` — an inbound call placed with AMI Originate into two
   temporary dialplan applications (`Gosub` → AGI → `Return` → route), created and removed by
   the test: confirm with key `1`, key `2`, three timeouts, hangup during the question, and a
@@ -224,9 +278,22 @@ Outbound calls have no `M_INBOUND`, so every added line is inert for them.
 ## Known limits
 
 - Key `2` leaves no row in the 1C poll register; the place keeps its current status and the
-  operator decides manually.
+  operator decides manually. The same holds for a call without input and for a hangup: the
+  row is closed with `SUCCESS_POLLING` and no answer.
+- Key `2` is served in the first question only; in the following questions it is an invalid
+  key.
+- The decision is trusted by the caller number: anyone who presents the passenger's number
+  can confirm or refuse the booking.
 - If the poll itself defines key `2`, the poll's own action runs instead of the return.
 - Caller numbers shorter than 10 digits do not match task rows created by 1C.
+- If an inbound call is claimed in the short window between `WorkerDialer` taking its slice
+  and publishing `EVENT_CREATE_CALL_FILE` for the same row, the call file is still spawned:
+  the robot calls the passenger a second time during the poll, and the answers of that leg
+  are stored without the `-` prefix. The row state is not affected.
+- A row (a sibling, or the one being recovered) is closed only after its answer copies are
+  saved; if copying fails the row stays open and `resetStuckInbound()` retries (the copy is
+  idempotent). On recovery the answers are copied under the row's task before `saveStateData`
+  closes it, so a row is never left closed without its answers.
 
 ## Client data observed on 2026-12-09
 
