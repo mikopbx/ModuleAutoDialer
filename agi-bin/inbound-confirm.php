@@ -64,6 +64,8 @@ try {
     $args = inboundConfirmArgs($argv ?? []);
     $pollingIds = array_values(array_filter(array_map('trim', explode(',', (string)($args['polling'] ?? ''))), 'strlen'));
     $agi = new AGI();
+    $linkedId = (string)$agi->get_variable('CHANNEL(linkedid)', true);
+    $callId   = (string)$agi->get_variable('CHANNEL(callid)', true);
     if (empty($pollingIds)) {
         // Без списка опросов сценарий не запускаем: иначе выполнится любая задача номера.
         Util::sysLogMsg($syslogTag, 'Не задан аргумент polling=<id опроса>; вызов оставлен стандартному маршруту');
@@ -72,18 +74,29 @@ try {
     $phone = preg_replace('/\D/', '', (string)($agi->request['agi_callerid'] ?? ''));
     if (strlen((string)$phone) < 5) {
         // Анонимный или служебный вызов.
+        Util::sysLogMsg($syslogTag, 'Номер звонящего пуст или короче 5 цифр («' . $phone . '»), опрос не запускается; linkedId=' . $linkedId, LOG_INFO);
         exit(0);
     }
     if (!empty($agi->get_variable('M_TASK_ID', true))) {
         // Вызов уже относится к обзвону.
+        Util::sysLogMsg($syslogTag, 'Вызов уже относится к обзвону (M_TASK_ID задан), пропуск; linkedId=' . $linkedId, LOG_INFO);
         exit(0);
     }
     $phoneId  = ConnectorDB::getPhoneIndex($phone);
-    $linkedId = (string)$agi->get_variable('CHANNEL(linkedid)', true);
-    $callId   = (string)$agi->get_variable('CHANNEL(callid)', true);
     $context  = ConnectorDB::invoke('startInboundPolling', [$phoneId, $phone, $linkedId, $callId, $pollingIds], true, 15);
     if (empty($context['taskId'])) {
-        Util::sysLogMsg($syslogTag, 'Номер ' . $phoneId . ': опрос не запущен (' . ($context['reason'] ?? 'no answer') . ')');
+        if (empty($context)) {
+            // invoke() вернул пустой ответ: воркер не ответил за таймаут.
+            $reason = 'нет ответа ConnectorDB (таймаут?)';
+            $level  = LOG_WARNING;
+        } else {
+            $reason = (string)($context['reason'] ?? '');
+            if ($reason === '') {
+                $reason = 'причина не указана';
+            }
+            $level  = LOG_INFO;
+        }
+        Util::sysLogMsg($syslogTag, 'Номер ' . $phoneId . ': опрос не запущен (' . $reason . '); linkedId=' . $linkedId, $level);
         exit(0);
     }
     $agi->set_variable('M_TASK_ID', (string)$context['taskId']);
@@ -102,7 +115,7 @@ try {
         // Абонент положил трубку, пока выполнялся запрос к ConnectorDB: строка уже захвачена,
         // а обработчик отбойки на повешенный канал не встаёт. Закрываем строку сами, иначе
         // номер останется в InboundPolling и обзвон по нему не состоится.
-        Util::sysLogMsg($syslogTag, 'Номер ' . $phoneId . ': вызов завершён до начала опроса, строка задачи ' . $context['taskId'] . ' закрывается');
+        Util::sysLogMsg($syslogTag, 'Номер ' . $phoneId . ': вызов завершён до начала опроса, строка задачи ' . $context['taskId'] . ' закрывается; linkedId=' . $linkedId);
         ConnectorDB::invoke(ConnectorDB::FUNC_SAVE_STATE, [ConnectorDB::EVENT_END_CALL, $phone, (string)$context['taskId'], [
             'ID'         => $linkedId,
             'CALL_ID'    => $callId,
@@ -113,8 +126,8 @@ try {
         ]], false);
         exit(0);
     }
-    Util::sysLogMsg($syslogTag, 'Номер ' . $phoneId . ': задача ' . $context['taskId'] . ', опрос ' . $context['pollingId']);
+    Util::sysLogMsg($syslogTag, 'Номер ' . $phoneId . ': задача ' . $context['taskId'] . ', опрос ' . $context['pollingId'] . '; linkedId=' . $linkedId, LOG_INFO);
     $agi->exec('Goto', 'dialer-polling,' . $context['pollingId'] . ',1');
 } catch (\Throwable $e) {
-    Util::sysLogMsg($syslogTag, 'Ошибка: ' . $e->getMessage());
+    Util::sysLogMsg($syslogTag, 'Ошибка: ' . $e->getMessage() . ' в ' . $e->getFile() . ':' . $e->getLine(), LOG_ERR);
 }

@@ -1576,10 +1576,12 @@ class ConnectorDB extends WorkerBase
             $matched[$taskId] = $taskRows;
         }
         if(empty($matched)){
-            if(!empty($byTask)){
-                // Строки номера были, но не подошли — причина полезна для диагностики.
-                $this->logger->writeInfo(['action' => __FUNCTION__, 'phoneId' => $phoneId, 'reason' => $res['reason']]);
+            if(empty($byTask)){
+                // Номер не найден ни в одной открытой/паузной задаче с опросом из списка.
+                $res['reason'] = 'no task rows for phoneId with this poll';
             }
+            // Причина полезна для диагностики: логируем и отсутствие строк, и отказ по условиям.
+            $this->logger->writeInfo(['action' => __FUNCTION__, 'phoneId' => $phoneId, 'linkedId' => $linkedId, 'reason' => $res['reason']]);
             return $res;
         }
 
@@ -1636,6 +1638,7 @@ class ConnectorDB extends WorkerBase
         $this->logger->writeInfo([
             'action' => __FUNCTION__,
             'phoneId' => $phoneId,
+            'linkedId' => $linkedId,
             'taskId' => $primaryId,
             'pollingId' => (string)$latest['pollingId'],
             'tasks' => array_keys($matched),

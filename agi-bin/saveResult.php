@@ -19,6 +19,7 @@
  */
 
 use MikoPBX\Core\Asterisk\AGI;
+use MikoPBX\Core\System\Util;
 use Modules\ModuleAutoDialer\bin\ConnectorDB;
 use Modules\ModuleAutoDialer\Models\PolingResults;
 require_once 'Globals.php';
@@ -28,7 +29,8 @@ $result = new PolingResults();
 $result->pollingId      = $argv[1]??'';
 $result->questionCrmId  = $argv[2]??'';
 // Ответы входящего вызова храним с префиксом «-»: 1С показывает их как решение пассажира.
-if ((string)$agi->get_variable('M_INBOUND', true) === '1' && $result->questionCrmId !== '' && $result->questionCrmId[0] !== '-') {
+$isInbound = (string)$agi->get_variable('M_INBOUND', true) === '1';
+if ($isInbound && $result->questionCrmId !== '' && $result->questionCrmId[0] !== '-') {
     $result->questionCrmId = '-' . $result->questionCrmId;
 }
 $result->result         = $argv[3]??'';
@@ -61,4 +63,8 @@ if ($needRecognize === '1') {
     $dataToSave['lang'] = empty($sttLang) ? 'ru-RU' : $sttLang;
 }
 
+// Трассировка ответа входящего вызова для отладки; исходящий обзвон не логируем, чтобы не раздувать журнал.
+if ($isInbound) {
+    Util::sysLogMsg('inbound-saveResult', 'ответ: taskId=' . $result->taskId . ' questionCrmId=' . $result->questionCrmId . ' exten=' . $result->exten . ' phoneId=' . $result->phoneId . ' linkedId=' . $result->linkedId, LOG_INFO);
+}
 ConnectorDB::invoke('savePolingResult', [$dataToSave], false);
