@@ -65,6 +65,6 @@ if ($needRecognize === '1') {
 
 // Трассировка ответа входящего вызова для отладки; исходящий обзвон не логируем, чтобы не раздувать журнал.
 if ($isInbound) {
-    Util::sysLogMsg('inbound-saveResult', 'ответ: taskId=' . $result->taskId . ' questionCrmId=' . $result->questionCrmId . ' exten=' . $result->exten . ' phoneId=' . $result->phoneId . ' linkedId=' . $result->linkedId, LOG_INFO);
+    Util::sysLogMsg('inbound-saveResult', 'ответ: taskId=' . $result->taskId . ' questionCrmId=' . $result->questionCrmId . ' exten=' . $result->exten . ' phoneId=' . $result->phoneId . ' linkedId=' . $result->linkedId, LOG_WARNING);
 }
 ConnectorDB::invoke('savePolingResult', [$dataToSave], false);

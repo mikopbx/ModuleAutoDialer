@@ -74,12 +74,12 @@ try {
     $phone = preg_replace('/\D/', '', (string)($agi->request['agi_callerid'] ?? ''));
     if (strlen((string)$phone) < 5) {
         // Анонимный или служебный вызов.
-        Util::sysLogMsg($syslogTag, 'Номер звонящего пуст или короче 5 цифр («' . $phone . '»), опрос не запускается; linkedId=' . $linkedId, LOG_INFO);
+        Util::sysLogMsg($syslogTag, 'Номер звонящего пуст или короче 5 цифр («' . $phone . '»), опрос не запускается; linkedId=' . $linkedId, LOG_WARNING);
         exit(0);
     }
     if (!empty($agi->get_variable('M_TASK_ID', true))) {
         // Вызов уже относится к обзвону.
-        Util::sysLogMsg($syslogTag, 'Вызов уже относится к обзвону (M_TASK_ID задан), пропуск; linkedId=' . $linkedId, LOG_INFO);
+        Util::sysLogMsg($syslogTag, 'Вызов уже относится к обзвону (M_TASK_ID задан), пропуск; linkedId=' . $linkedId, LOG_WARNING);
         exit(0);
     }
     $phoneId  = ConnectorDB::getPhoneIndex($phone);
@@ -94,7 +94,7 @@ try {
             if ($reason === '') {
                 $reason = 'причина не указана';
             }
-            $level  = LOG_INFO;
+            $level  = LOG_WARNING;
         }
         Util::sysLogMsg($syslogTag, 'Номер ' . $phoneId . ': опрос не запущен (' . $reason . '); linkedId=' . $linkedId, $level);
         exit(0);
@@ -126,7 +126,7 @@ try {
         ]], false);
         exit(0);
     }
-    Util::sysLogMsg($syslogTag, 'Номер ' . $phoneId . ': задача ' . $context['taskId'] . ', опрос ' . $context['pollingId'] . '; linkedId=' . $linkedId, LOG_INFO);
+    Util::sysLogMsg($syslogTag, 'Номер ' . $phoneId . ': задача ' . $context['taskId'] . ', опрос ' . $context['pollingId'] . '; linkedId=' . $linkedId, LOG_WARNING);
     $agi->exec('Goto', 'dialer-polling,' . $context['pollingId'] . ',1');
 } catch (\Throwable $e) {
     Util::sysLogMsg($syslogTag, 'Ошибка: ' . $e->getMessage() . ' в ' . $e->getFile() . ':' . $e->getLine(), LOG_ERR);
