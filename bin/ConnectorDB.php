@@ -1941,7 +1941,9 @@ class ConnectorDB extends WorkerBase
                 }
                 // Remove already existing numbers from the index
                 unset($indexPhones[$indexRow]);
-                unset($phoneIdIndex[$oldResult->phoneId]);
+                // ВАЖНО: $phoneIdIndex[$oldResult->phoneId] не сбрасываем. Иначе вторая строка
+                // того же номера (строка входящего вызова или повторной попытки) будет принята
+                // за «номера нет в списке» и удалена при переотправке задачи из 1С.
             }
         }
 
