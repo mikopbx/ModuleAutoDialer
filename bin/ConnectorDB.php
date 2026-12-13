@@ -826,7 +826,9 @@ class ConnectorDB extends WorkerBase
     /**
      * Сброс зависших записей, которые не были корректно закрыты.
      * CreateCallFile — переходное состояние (Asterisk забирает call-файл за секунды), таймаут 120с.
-     * Остальные активные состояния — вызов может идти долго, таймаут 1 час как страховка.
+     * endCall — вызов завершён, но не закрыт, таймаут 300с.
+     * Активные состояния исходящего вызова (afterDialOut, startDial, EVENT_POLLING) — обзвон длится
+     * минуты, поэтому строка старше часа означает потерю события завершения; таймаут 3600с.
      * InboundPolling — строка входящего вызова после потери событий, таймаут 900с (resetStuckInbound).
      */
     private function resetStuckCallFiles(): void
@@ -835,14 +837,20 @@ class ConnectorDB extends WorkerBase
         $this->doResetStuck(self::EVENT_CREATE_CALL_FILE, 120);
         // Остальные состояния — длинный таймаут, вызов мог идти долго.
         $this->doResetStuck(self::EVENT_END_CALL, 300);
-        // Строка входящего вызова, оставшаяся открытой после потери событий.
+        // Активные состояния исходящего вызова: обзвон длится минуты, поэтому строка старше часа
+        // означает потерю события завершения. Без сброса она навсегда занимает слот каналов задачи.
+        $this->doResetStuck(self::EVENT_AFTER_DIAL_OUT, 3600);
+        $this->doResetStuck(self::EVENT_START_DIAL_IN, 3600);
+        $this->doResetStuck(self::EVENT_POLLING, 3600, self::RESULT_FAIL_POLLING);
+        // Строка входящего вызова, оставшейся открытой после потери событий.
         $this->resetStuckInbound(900);
     }
 
     /**
      * Сброс записей в конкретном состоянии, зависших дольше $timeout секунд.
+     * @param string $result итоговый статус строки (по умолчанию FAIL)
      */
-    private function doResetStuck(string $state, int $timeout): void
+    private function doResetStuck(string $state, int $timeout, string $result = self::RESULT_FAIL): void
     {
         $stuckRows = TaskResults::find([
             'state = :state: AND closeTime = 0 AND changeTime < :cutoff:',
@@ -860,7 +868,7 @@ class ConnectorDB extends WorkerBase
                 'stuckSince' => date('Y-m-d H:i:s', (int)$row->changeTime),
             ]);
             $row->state      = self::EVENT_FAIL_ORIGINATE;
-            $row->result     = self::RESULT_FAIL;
+            $row->result     = $result;
             $row->closeTime  = time();
             $row->changeTime = time();
             $row->save();
