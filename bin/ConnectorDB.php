@@ -165,10 +165,18 @@ class ConnectorDB extends WorkerBase
             $res_data = [];
             $funcName = $data['function']??'';
             if(in_array($funcName, self::ALLOWED_IPC_METHODS, true) && method_exists($this, $funcName)){
-                if(count($data['args']) === 0){
-                    $res_data = $this->$funcName();
-                }else{
-                    $res_data = $this->$funcName(...$data['args']??[]);
+                try {
+                    if(count($data['args']) === 0){
+                        $res_data = $this->$funcName();
+                    }else{
+                        $res_data = $this->$funcName(...$data['args']??[]);
+                    }
+                } catch (\Throwable $e) {
+                    // Исключение между begin() и commit() оставляет транзакцию открытой: соединение
+                    // держит RESERVED-lock SQLite и замораживает запись в БД для всех процессов.
+                    $this->rollBackLeakedTransaction($funcName);
+                    $this->logger->writeError(['action' => __FUNCTION__, 'function' => $funcName, 'error' => $e->getMessage(), 'file' => $e->getFile() . ':' . $e->getLine()]);
+                    $res_data = ['error' => $e->getMessage(), 'function' => $funcName];
                 }
             }
             if ($res_data instanceof PBXApiResult) {
@@ -177,6 +185,38 @@ class ConnectorDB extends WorkerBase
             if(isset($data['need-ret'])){
                 $tube->reply(serialize($res_data));
             }
+        }
+    }
+
+    /**
+     * Открывает транзакцию. Если предыдущая осталась открытой (исключение между begin() и commit()),
+     * сначала откатывает её: иначе begin() падает с «There is already an active transaction», а соединение
+     * держит RESERVED-lock SQLite, замораживая запись в БД для всех процессов.
+     * @return void
+     */
+    private function beginTransaction(): void
+    {
+        if ($this->moduleDb !== null && $this->moduleDb->isUnderTransaction()) {
+            $this->rollBackLeakedTransaction('beginTransaction');
+        }
+        $this->moduleDb->begin();
+    }
+
+    /**
+     * Откатывает оставленную открытой транзакцию — страховка от «замороженной» БД.
+     * @param string $context
+     * @return void
+     */
+    private function rollBackLeakedTransaction(string $context): void
+    {
+        if ($this->moduleDb === null || !$this->moduleDb->isUnderTransaction()) {
+            return;
+        }
+        try {
+            $this->moduleDb->rollback();
+            $this->logger->writeError(['action' => __FUNCTION__, 'context' => $context, 'state' => 'Rolled back a leaked open transaction']);
+        } catch (\Throwable $e) {
+            $this->logger->writeError(['action' => __FUNCTION__, 'context' => $context, 'error' => 'Rollback failed: ' . $e->getMessage()]);
         }
     }
 
@@ -1063,7 +1103,7 @@ class ConnectorDB extends WorkerBase
     {
         $res = new PBXApiResult();
         $res->success = true;
-        $this->moduleDb->begin();
+        $this->beginTransaction();
         /** @var Tasks $task */
         $task = Tasks::findFirst(['id = :id:', 'bind' => ['id' => $id]]);
         if($task){
@@ -1092,7 +1132,7 @@ class ConnectorDB extends WorkerBase
     public function addClient($data):array
     {
         $res = new PBXApiResult();
-        $this->moduleDb->begin();
+        $this->beginTransaction();
         foreach ($data as $clientData){
             $existingKeys = array_column($clientData['properties'], 'value', 'key');
             if (!isset($existingKeys['NAME'])) {
@@ -1147,7 +1187,7 @@ class ConnectorDB extends WorkerBase
     public function deleteClient($id):array
     {
         $res = new PBXApiResult();
-        $this->moduleDb->begin();
+        $this->beginTransaction();
 
         $id = trim($id);
         $client = Clients::findFirst(['crmId = :crmId:', 'bind' => ['crmId' => $id]]);
@@ -1232,7 +1272,7 @@ class ConnectorDB extends WorkerBase
     public function addPolling($data):array
     {
         $res = new PBXApiResult();
-        $this->moduleDb->begin();
+        $this->beginTransaction();
 
         $crmId = trim($data['crmId']??'');
         if(empty($crmId)){
@@ -1269,7 +1309,7 @@ class ConnectorDB extends WorkerBase
     public function deletePolling($id)
     {
         $res = new PBXApiResult();
-        $this->moduleDb->begin();
+        $this->beginTransaction();
 
         $poll = Polling::findFirst(['id = :id:', 'bind' => ['id' => $id]]);
         $pResult  = $poll ? $poll->delete() : true;
@@ -1446,7 +1486,7 @@ class ConnectorDB extends WorkerBase
      */
     public function addTask($data):array
     {
-        $this->moduleDb->begin();
+        $this->beginTransaction();
         $res = $this->changeTask($data['id']??'', $data, true);
         if($res->success){
             $data['id'] = (int)$res->data['id'];
@@ -1586,7 +1626,7 @@ class ConnectorDB extends WorkerBase
         }
 
         try {
-            $this->moduleDb->begin();
+            $this->beginTransaction();
             foreach ($matched as $taskId => $taskRows) {
                 $claimed = false;
                 foreach ($taskRows as $row) {
@@ -1654,7 +1694,7 @@ class ConnectorDB extends WorkerBase
      */
     public function taskSignalClose($data):array
     {
-        $this->moduleDb->begin();
+        $this->beginTransaction();
         $res = new PBXApiResult();
         $data['phoneId'] = self::getPhoneIndex($data['phone']??'');
         if(empty($data['phoneId'])){
