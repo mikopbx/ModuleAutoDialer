@@ -1973,26 +1973,31 @@ class ConnectorDB extends WorkerBase
             'conditions' => 'taskId = :taskId:',
             'bind' => ['taskId' => $data['id']]
         ]);
+        $updatedPhones = [];
         foreach ($oldResultsTask as $oldResult){
             $indexRow = $phoneIdIndex[$oldResult->phoneId] ?? false;
             if($indexRow === false){
                 // Phone number no longer in the list
                 $oldResult->delete();
-            }else{
-                if(intval($oldResult->closeTime) < 1 ){
-                    $oldResult->params        = $indexPhones[$indexRow]['params'];
-                    $oldResult->clientId      = $indexPhones[$indexRow]['clientId'];
-                    $oldResult->timeCallAllow = $this->getTimestampFromDate($indexPhones[$indexRow]['timeCallAllow']);
-                    $oldResult->timeOffsetMinutes = $indexPhones[$indexRow]['timeOffsetMinutes'];
-                    $oldResult->changeTime    = microtime(true);
-                    $oldResult->save();
-                }
-                // Remove already existing numbers from the index
-                unset($indexPhones[$indexRow]);
-                // ВАЖНО: $phoneIdIndex[$oldResult->phoneId] не сбрасываем. Иначе вторая строка
-                // того же номера (строка входящего вызова или повторной попытки) будет принята
-                // за «номера нет в списке» и удалена при переотправке задачи из 1С.
+                continue;
             }
+            if (isset($updatedPhones[$oldResult->phoneId])) {
+                // Вторая и последующие строки номера (повторная попытка, строка входящего
+                // вызова): номер уже обработан по первой строке, эти строки не трогаем.
+                continue;
+            }
+            // Запоминаем номер и исключаем его из вставки по первой же строке.
+            $updatedPhones[$oldResult->phoneId] = true;
+            if(intval($oldResult->closeTime) < 1 ){
+                $oldResult->params        = $indexPhones[$indexRow]['params'];
+                $oldResult->clientId      = $indexPhones[$indexRow]['clientId'];
+                $oldResult->timeCallAllow = $this->getTimestampFromDate($indexPhones[$indexRow]['timeCallAllow']);
+                $oldResult->timeOffsetMinutes = $indexPhones[$indexRow]['timeOffsetMinutes'];
+                $oldResult->changeTime    = microtime(true);
+                $oldResult->save();
+            }
+            // Remove already existing numbers from the index
+            unset($indexPhones[$indexRow]);
         }
 
         // Batch insert new phone numbers via raw SQL
@@ -2049,8 +2054,11 @@ class ConnectorDB extends WorkerBase
         return $result;
     }
 
-    private function getTimestampFromDate(string $dateString):int
+    private function getTimestampFromDate($dateString):int
     {
+        // Может прийти null (например, у номера нет timeCallAllow): типизированный параметр
+        // превратил бы это в TypeError посреди транзакции addTask, поэтому приводим к строке.
+        $dateString = (string)$dateString;
         $db_tz = PbxSettings::getValueByKey('PBXTimezone');
         $timezone = new \DateTimeZone($db_tz);
         $date = \DateTime::createFromFormat('d.m.Y H:i:s', $dateString, $timezone);
