@@ -1973,7 +1973,7 @@ class ConnectorDB extends WorkerBase
             'conditions' => 'taskId = :taskId:',
             'bind' => ['taskId' => $data['id']]
         ]);
-        $updatedPhones = [];
+        $existingPhones = [];
         foreach ($oldResultsTask as $oldResult){
             $indexRow = $phoneIdIndex[$oldResult->phoneId] ?? false;
             if($indexRow === false){
@@ -1981,14 +1981,11 @@ class ConnectorDB extends WorkerBase
                 $oldResult->delete();
                 continue;
             }
-            if (isset($updatedPhones[$oldResult->phoneId])) {
-                // Вторая и последующие строки номера (повторная попытка, строка входящего
-                // вызова): номер уже обработан по первой строке, эти строки не трогаем.
-                continue;
-            }
-            // Запоминаем номер и исключаем его из вставки по первой же строке.
-            $updatedPhones[$oldResult->phoneId] = true;
+            // Номер уже представлен строкой (или несколькими — повторные попытки, строка
+            // входящего вызова): не вставляем его заново, сами строки не удаляем.
+            $existingPhones[$oldResult->phoneId] = true;
             if(intval($oldResult->closeTime) < 1 ){
+                // Каждую открытую строку номера обновляем данными из 1С.
                 $oldResult->params        = $indexPhones[$indexRow]['params'];
                 $oldResult->clientId      = $indexPhones[$indexRow]['clientId'];
                 $oldResult->timeCallAllow = $this->getTimestampFromDate($indexPhones[$indexRow]['timeCallAllow']);
@@ -1996,8 +1993,13 @@ class ConnectorDB extends WorkerBase
                 $oldResult->changeTime    = microtime(true);
                 $oldResult->save();
             }
-            // Remove already existing numbers from the index
-            unset($indexPhones[$indexRow]);
+        }
+
+        // Remove already existing numbers from the insert list.
+        foreach ($indexPhones as $key => $numData) {
+            if (isset($existingPhones[$numData['phoneId']])) {
+                unset($indexPhones[$key]);
+            }
         }
 
         // Batch insert new phone numbers via raw SQL
