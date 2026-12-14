@@ -1477,11 +1477,13 @@ class ConnectorDB extends WorkerBase
         }
         if(!empty($offset)){
             $filter['conditions'] .= ((!empty($filter['conditions']))?' AND ':'') . 'id > :offset:';
-            $filter['bind']['offset'] = $offset;
+            $filter['bind']['offset'] = (int)$offset;
         }
-        if(!empty($limit)){
-            $filter['limit'] = $limit;
-        }
+        // Без лимита выборка отдаёт все задачи — их десятки тысяч, и ConnectorDB падает по памяти
+        // при формировании ответа (OOM 128 МБ на АТС клиента). По умолчанию 1000, не больше 10000 —
+        // как в getResults(); для остального используются limit/offset.
+        $limit = (int)$limit;
+        $filter['limit'] = ($limit > 0) ? min($limit, 10000) : 1000;
         $task = Tasks::find($filter);
         $res->data['results'] = $this->saveResultInTmpFile($task->toArray());
         return $res->getResult();
