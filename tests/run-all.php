@@ -26,6 +26,7 @@ $unitTests = [
     'unit/test-time-offset-storage-contract.php',
     'unit/test-time-offset-api.php',
     'unit/test-time-offset-selection.php',
+    'unit/test-task-removed-phones.php',
     'unit/test-inbound-departure-date.php',
     'unit/test-inbound-start.php',
     'unit/test-inbound-dialplan.php',

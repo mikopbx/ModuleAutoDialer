@@ -7,25 +7,10 @@
 
 require_once 'Globals.php';
 require_once __DIR__ . '/../lib/TestRunner.php';
+require_once __DIR__ . '/../lib/DialplanChecks.php';
 
 use Modules\ModuleAutoDialer\bin\ConnectorDB;
 use Modules\ModuleAutoDialer\Lib\AutoDialerConf;
-
-/**
- * Контексты диалплана: имя => текст с отступами, свёрнутыми в один пробел.
- */
-function inboundDialplanContexts(string $conf): array
-{
-    $result = [];
-    if (!preg_match_all('/^\[([^\]]+)\]\R(.*?)(?=^\[|\z)/ms', $conf, $matches, PREG_SET_ORDER)) {
-        return $result;
-    }
-    foreach ($matches as $match) {
-        $result[$match[1]] = trim((string)preg_replace('/\s+/', ' ', $match[2]));
-    }
-
-    return $result;
-}
 
 $runner = new TestRunner('Inbound Dialplan');
 
@@ -35,7 +20,7 @@ $runner->run('Inbound contexts and lines are generated', function (): void {
     assertContains('[dialer-inbound-hangup]', $conf, 'Hangup context generated');
     assertContains('same => n,Set(RETRY_COUNTER=0)', $conf, 'Retry counter reset at poll entry');
 
-    $contexts = inboundDialplanContexts($conf);
+    $contexts = DialplanChecks::contexts($conf);
 
     // Возврат в маршрут: строка закрывается, переменные опроса снимаются с канала.
     $return = (string)($contexts['dialer-inbound-return'] ?? '');
@@ -75,24 +60,13 @@ $runner->run('Inbound contexts and lines are generated', function (): void {
         'Three plays return injected'
     );
 
-    // Каждый переход к другому вопросу (по клавише и по defPress) начинается с нового счётчика повторов.
-    // Контекст dialer-polling не в счёт: там вход в первый вопрос.
-    $reset = 'same => n,ExecIf($["${M_INBOUND}x" != "x"]?Set(RETRY_COUNTER=0))';
-    $jumps = 0;
-    $resetJumps = 0;
-    foreach ($contexts as $name => $text) {
-        if (strncmp((string)$name, 'dialer-polling-', 15) !== 0) {
-            continue;
-        }
-        $jumps += preg_match_all('/ same => n,Goto\(dialer-polling-[^,]+,s,1\)/', $text);
-        $resetJumps += preg_match_all('/' . preg_quote($reset, '/') . ' same => n,Goto\(dialer-polling-[^,]+,s,1\)/', $text);
-    }
-    if ($jumps === 0) {
+    $resets = DialplanChecks::retryCounterResets($contexts);
+    if ($resets['jumps'] === 0) {
         echo "  NOTE: no poll with a jump to another question on this PBX; counter reset on jump not checked\n";
 
         return;
     }
-    assertEq($jumps, $resetJumps, 'Every jump to another question starts the retry counter anew');
+    assertEq([], $resets['errors'], 'Every jump to another question resets the retry counter as required');
 });
 
 exit($runner->exitCode());

@@ -260,7 +260,7 @@ class AutoDialerConf extends ConfigClass
                 }
                 if(empty($question->questionText) && empty($question->questionFile) && (!empty($question->defPress) || $question->defPress == "0") ){
                     $questionContexts[$context] = "exten => s,1,Goto($context,$question->defPress,1)".PHP_EOL."\t";
-                    $questionContexts[$context].= $this->genPolingActionsContexts($question->id, $question->crmId, $pollingData->id, $question->lang, (string)($question->defPress ?? ''), $isFirstQuestion);
+                    $questionContexts[$context].= $this->genPolingActionsContexts($question->id, $question->crmId, $pollingData->id, $question->lang, (string)($question->defPress ?? ''), $isFirstQuestion, true);
                     continue;
                 }
                 if($question->questionFile && file_exists($question->questionFile)){
@@ -308,7 +308,7 @@ class AutoDialerConf extends ConfigClass
      * @param bool $isFirstQuestion первый вопрос опроса — в него добавляется клавиша «оператор»
      * @return string
      */
-    private function genPolingActionsContexts($questionId, $questionCrmId, $pollingDataId, $lang, string $defPress = '', bool $isFirstQuestion = false):string
+    private function genPolingActionsContexts($questionId, $questionCrmId, $pollingDataId, $lang, string $defPress = '', bool $isFirstQuestion = false, bool $autoPress = false):string
     {
         $conf = '';
         $hasKeyTwo = false;
@@ -389,9 +389,15 @@ class AutoDialerConf extends ConfigClass
                 continue;
             }
             if($actionData->nextQuestion !== null && $actionData->nextQuestion !== ''){
-                // Входящий вызов: счётчик повторов начинается заново на каждом вопросе, иначе следующий вопрос
-                // недополучит воспроизведения после первого. Для исходящего обзвона счётчик общий, как раньше.
-                $conf.= 'same => n,ExecIf($["${M_INBOUND}x" != "x"]?Set(RETRY_COUNTER=0))'.PHP_EOL."\t";
+                // Счётчик повторов начинается заново на каждом вопросе, иначе следующий вопрос
+                // недополучит воспроизведения после первого.
+                if($autoPress){
+                    // Действие выполняется без нажатия клавиши (вопрос без текста). Для исходящего обзвона счётчик
+                    // не сбрасываем: опрос с возвратом к прошлому вопросу крутился бы бесконечно при молчащем абоненте.
+                    $conf.= 'same => n,ExecIf($["${M_INBOUND}x" != "x"]?Set(RETRY_COUNTER=0))'.PHP_EOL."\t";
+                }else{
+                    $conf.= 'same => n,Set(RETRY_COUNTER=0)'.PHP_EOL."\t";
+                }
                 $conf.= "same => n,Goto(dialer-polling-$pollingDataId-$actionData->nextQuestion,s,1)".PHP_EOL."\t";
             }else{
                 $conf.= $this->getAgiActionCmd(ConnectorDB::EVENT_POLLING_END).PHP_EOL."\t";
@@ -409,6 +415,7 @@ class AutoDialerConf extends ConfigClass
         $conf.= 'exten => t,1,ExecIf($["${M_INBOUND}x" != "x" && ${RETRY_COUNTER} >= 3]?Goto(dialer-inbound-return,s,1))'.PHP_EOL;
         if ($defPress !== '') {
             // Входящий вызов: вопрос покидается без ответа — счётчик повторов начинается заново.
+            // Для исходящего обзвона счётчик остаётся общим: он ограничивает опрос молчащего абонента.
             $conf.= 'same => n,ExecIf($["${M_INBOUND}x" != "x"]?Set(RETRY_COUNTER=0))'.PHP_EOL."\t";
             $conf.= "same => n,Goto(dialer-polling-$pollingDataId-$defPress,s,1)".PHP_EOL;
         } else {

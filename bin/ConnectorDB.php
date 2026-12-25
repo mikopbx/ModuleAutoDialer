@@ -80,6 +80,8 @@ class ConnectorDB extends WorkerBase
     public const RESULT_FAIL_POLLING                = 'FAIL_POLLING';
 
     private const BATCH_INSERT_SIZE = 100;
+    // Метка в params: номер исключён из задачи внешней системой, строка хранится как история обзвона.
+    private const PARAM_REMOVED = '__removed';
 
     private Logger $logger;
     /** @var \Phalcon\Db\Adapter\AdapterInterface Соединение с БД модуля */
@@ -553,7 +555,8 @@ class ConnectorDB extends WorkerBase
         // Check whether to ignore the call result status.
         $attemptUntilSignal = (int)($data['ATTEMPT_UTIL_SIGNAL'] ?? 0);
         // Для строки входящего вызова новую попытку не создаём: пассажир уже на связи.
-        $allowRetry = !$isInboundRow && !$inboundEvent;
+        // Номер исключён из задачи во время вызова — повторно не звоним.
+        $allowRetry = !$isInboundRow && !$inboundEvent && !self::isRemovedRow($taskRow->params);
         if(!$result){
             $this->logger->writeError(['action' => __FUNCTION__, 'state' => 'Fail update state', 'outNum' => $outNum, 'taskId' => $taskId, 'data' => $data]);
         }elseif($allowRetry && (( ($attemptUntilSignal === 1 && !empty($taskRow->result)) || strpos($taskRow->result ?? '', self::RESULT_FAIL) === 0)
@@ -963,6 +966,11 @@ class ConnectorDB extends WorkerBase
                     'CALL_ID' => $row->verboseCallId,
                     'TIME'    => time(),
                 ]);
+                continue;
+            }
+            if (self::isRemovedRow($row->params)) {
+                // Номер исключили из задачи во время вызова — в очередь обзвона не возвращаем.
+                $row->delete();
                 continue;
             }
             // Пассажира не опросили — номер снова в очереди обзвона.
@@ -1593,6 +1601,10 @@ class ConnectorDB extends WorkerBase
         $matched = [];
         foreach ($byTask as $taskId => $taskRows) {
             $latest = end($taskRows);
+            if (self::isRemovedRow($latest['params'])) {
+                $res['reason'] = 'phone removed from task';
+                continue;
+            }
             $params = @unserialize((string)($latest['params'] ?? ''), ['allowed_classes' => false]);
             $speach = is_array($params) ? (string)($params['speach'] ?? '') : '';
             if (!InboundDepartureDate::isToday($speach)) {
@@ -1979,8 +1991,19 @@ class ConnectorDB extends WorkerBase
         foreach ($oldResultsTask as $oldResult){
             $indexRow = $phoneIdIndex[$oldResult->phoneId] ?? false;
             if($indexRow === false){
-                // Phone number no longer in the list
-                $oldResult->delete();
+                // Номера больше нет в списке. Не обзвоненную строку удаляем, строку состоявшейся
+                // (или идущей) попытки сохраняем с меткой — иначе теряется история обзвона.
+                // Строка, закрытая внешним сигналом, остаётся в CreateTask, но результат у неё есть.
+                if($oldResult->state === self::EVENT_CREATE_TASK && empty($oldResult->result)){
+                    $oldResult->delete();
+                }elseif(!self::isRemovedRow($oldResult->params)){
+                    $oldResult->params = self::markRemoved($oldResult->params);
+                    $oldResult->save();
+                }
+                continue;
+            }
+            if(intval($oldResult->closeTime) > 0 && self::isRemovedRow($oldResult->params)){
+                // История прошлого включения номера в задачу. Номер вернули в список — он обзванивается заново.
                 continue;
             }
             // Номер уже представлен строкой (или несколькими — повторные попытки, строка
@@ -2056,6 +2079,30 @@ class ConnectorDB extends WorkerBase
         }
 
         return $result;
+    }
+
+    /**
+     * Строка номера, исключённого из задачи: хранится как история, в обзвоне и опросах не участвует.
+     * @param mixed $params сериализованные параметры строки
+     * @return bool
+     */
+    private static function isRemovedRow($params):bool
+    {
+        $data = @unserialize((string)$params, ['allowed_classes' => false]);
+        return is_array($data) && isset($data[self::PARAM_REMOVED]);
+    }
+
+    /**
+     * Добавляет в параметры строки метку исключения номера из задачи.
+     * @param mixed $params сериализованные параметры строки
+     * @return string
+     */
+    private static function markRemoved($params):string
+    {
+        $data = @unserialize((string)$params, ['allowed_classes' => false]);
+        $data = is_array($data) ? $data : [];
+        $data[self::PARAM_REMOVED] = time();
+        return serialize($data);
     }
 
     private function getTimestampFromDate($dateString):int
