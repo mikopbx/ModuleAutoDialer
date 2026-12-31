@@ -3,7 +3,7 @@
     "description": "ModuleAutoDialer",
     "require": {
         "php": "7.4",
-        "phpoffice/phpspreadsheet": "1.29.2",
+        "phpoffice/phpspreadsheet": "^1.30.9",
         "cesargb/php-log-rotation": "2.5.0"
     },
     "autoload": {
