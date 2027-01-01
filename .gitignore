@@ -22,3 +22,6 @@ sessions/knowledge/
 # Test artifacts
 tests/bin/pjsua-linux-*
 tests/bin/.Dockerfile.pjsua
+
+# Зависимости Composer: ставятся при сборке через composer install
+/vendor/
